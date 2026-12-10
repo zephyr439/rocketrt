@@ -41,6 +41,19 @@ ATTACH_MAX = 0.1
 ATTACH_ELONG_MAX = 12.0
 ATTACH_ELONG = 2.0
 _TOPHAT_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+RAMP_SCALE = 2.0         # rule ramps: half-width x this around each threshold (0.5 stays exactly on the threshold)
+
+
+LEVELS = [(0.2, 0, "顺光/正常"), (0.5, 1, "轻微逆光/侧逆光"), (0.9, 2, "逆光"), (9.9, 3, "强逆光")]
+
+
+def level_of(score):
+    """Graded backlight: 0 normal (< 0.2), 1 slight / side backlight (0.2-0.5), 2 backlit (0.5-0.9), 3 strongly backlit
+    (>= 0.9). Levels 2-3 are what is_backlit() reports as True."""
+    for hi, lv, name in LEVELS:
+        if score < hi:
+            return lv, name
+    return 3, LEVELS[-1][2]
 
 
 @dataclass
@@ -53,6 +66,20 @@ class Backlight:
     @property
     def backlit(self):
         return self.score >= 0.5
+
+    @property
+    def level(self):
+        return level_of(self.score)[0]
+
+    @property
+    def level_name(self):
+        return level_of(self.score)[1]
+
+    @property
+    def clarity(self):
+        """0..1 how distinct and large the object is (None without an object box): low = hazy, washed out or tiny."""
+        c = self.feats.get("clarity", np.nan)
+        return None if c != c else float(c)
 
     def is_backlit(self, thr=0.5):
         return self.score >= thr
@@ -139,7 +166,8 @@ def measure(img_bgr, targets=None, attached="auto"):
     cum = np.cumsum(np.bincount(g.ravel(), minlength=256))
     n = g.size
     f = {"p1": _pct(cum, n, 0.01), "p5": _pct(cum, n, 0.05), "p50": _pct(cum, n, 0.50), "p75": _pct(cum, n, 0.75),
-         "p95": _pct(cum, n, 0.95), "mean": float(gf.mean())}
+         "p95": _pct(cum, n, 0.95), "p999": _pct(cum, n, 0.999), "mean": float(gf.mean())}
+    f["peak_ratio"] = f["p999"] / max(f["p50"], 1.0)          # brightest light against the typical level
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     f["colour"] = float(cv2.mean(hsv)[1])                                       # mean saturation (0..255)
     mag = cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3))
@@ -216,10 +244,18 @@ def measure(img_bgr, targets=None, attached="auto"):
     sat = ((g >= 245) & bg).astype(np.uint8)
     n3, _, st3, cen3 = _cc(sat)
     f["bg_blob"] = float(st3[1:, cv2.CC_STAT_AREA].max() / n) if n3 > 1 else 0.0
+    # the same against the picture's own white point: some video never reaches 235 (limited-range "TV" levels,
+    # white ~ 215), so a light source in it is never "clipped" in absolute terms
+    if f["p999"] >= 235:
+        f["bg_blob_rel"] = f["bg_blob"]
+        nl, stl, cenl = n3, st3, cen3
+    else:
+        nl, _, stl, cenl = _cc(((g >= max(120.0, f["p999"] - 8)) & bg).astype(np.uint8))
+        f["bg_blob_rel"] = float(stl[1:, cv2.CC_STAT_AREA].max() / n) if nl > 1 else 0.0
     # object-centred (informative, not used by the rules yet): surround minus object brightness, clipped surround,
     # distance of the largest clipped background blob in object sizes
     f["silh"] = f["ring_sat"] = f["src_dist"] = np.nan
-    f["sky_v"] = f["sky_std"] = f["obj_px"] = f["obj_rel"] = np.nan
+    f["sky_v"] = f["sky_std"] = f["sky_frac"] = f["obj_px"] = f["obj_rel"] = f["clarity"] = f["lit_frac"] = np.nan
     if objs:
         b = max(objs, key=lambda t: t.score)
         x0, y0, x1, y1 = np.asarray(b.box, np.float32) * sc
@@ -232,29 +268,58 @@ def measure(img_bgr, targets=None, attached="auto"):
         if bm.any() and ring.sum() > 10:
             f["silh"] = float(np.median(gw[ring]) - np.median(gw[bm]))
             f["ring_sat"] = float((gw[ring] >= 235).mean())
-        if n3 > 1:
-            i = 1 + int(np.argmax(st3[1:, cv2.CC_STAT_AREA]))
-            f["src_dist"] = float(np.hypot(cen3[i][0] - (x0 + x1) / 2, cen3[i][1] - (y0 + y1) / 2) / L)
+        if nl > 1:                                                   # largest light source (own white point)
+            i = 1 + int(np.argmax(stl[1:, cv2.CC_STAT_AREA]))
+            f["src_dist"] = float(np.hypot(cenl[i][0] - (x0 + x1) / 2, cenl[i][1] - (y0 + y1) / 2) / L)
         # ---- the object itself against the sky right around it (open-sky shots: nothing in the background shows
         # the light direction, only the object does -- a backlit body shows its unlit side, darker than the sky).
         # Brightness = V (max of B, G, R): a saturated blue sky is dark in grey levels but bright to the eye.
+        # The sky reference is the bright part of the surround (towers, trees or ground next to the object are
+        # darker than the sky and must not pull the reference down); sky_frac = how much of the surround is sky.
         vw = hsv[Y0:Y1, X0:X1, 2]
         sky = ring & (vw < 245)
         if sky.sum() >= 20:
             cw = small[Y0:Y1, X0:X1]
             idx = np.flatnonzero(sky)
-            idx = idx[:: max(1, len(idx) // 4000)]                   # a sample is enough for the medians
-            sky_bgr = np.median(cw.reshape(-1, 3)[idx].astype(np.float32), axis=0)
+            idx = idx[:: max(1, len(idx) // 4000)]                   # a sample is enough for the statistics
             sv = vw.ravel()[idx].astype(np.float32)
-            f["sky_v"], f["sky_std"] = float(np.median(sv)), float(sv.std())
+            f["sky_v"] = float(np.percentile(sv, 75))
+            like = sv >= 0.85 * f["sky_v"]
+            f["sky_frac"] = float(like.mean())
+            f["sky_std"] = float(sv[like].std()) if like.any() else np.nan
+            sky_bgr = np.median(cw.reshape(-1, 3)[idx[like]].astype(np.float32), axis=0)
             bx0, by0 = int(max(0, x0)) - X0, int(max(0, y0)) - Y0        # only the box itself is searched
             bx1, by1 = int(min(W, x1 + 1)) - X0, int(min(H, y1 + 1)) - Y0
             cb, vb, mb = cw[by0:by1, bx0:bx1], vw[by0:by1, bx0:bx1], bm[by0:by1, bx0:bx1]
             dd = cb.astype(np.float32) - sky_bgr
-            o = mb & ((dd * dd).sum(axis=2) > 900) & (vb < 245)       # object pixels: unlike the sky (> 30), not clipped
+            d2 = (dd * dd).sum(axis=2)
+            o = mb & (d2 > 900) & (vb < 245)                          # object pixels: unlike the sky (> 30), not clipped
             f["obj_px"] = float(o.sum() / max(1, mb.sum()))
+            # lit side: part of the box clearly brighter than the sky (clipped pixels included) -- a front- or
+            # side-lit body has one, a body in its own shadow does not
+            # bright regions that run out of the box are the exhaust (or the sun behind), not the body's lit side
+            lit = (vw >= min(250.0, 1.1 * f["sky_v"])).astype(np.uint8)
+            nlit, llab, lst, _ = _cc(lit)
+            if nlit > 1:
+                inb = np.zeros(lit.shape, bool)
+                inb[by0:by1, bx0:bx1] = True
+                out_px = np.bincount(llab[~inb].ravel(), minlength=nlit)
+                keep = out_px <= 0.25 * lst[:, cv2.CC_STAT_AREA]            # mostly inside the box
+                keep[0] = False
+                litb = keep[llab[by0:by1, bx0:bx1]]
+            else:
+                litb = np.zeros(mb.shape, bool)
+            f["lit_frac"] = float((litb & mb).sum() / max(1, mb.sum()))
             if o.sum() >= max(6, 0.03 * mb.sum()):
                 f["obj_rel"] = float(np.median(vb[o]) / max(f["sky_v"], 1.0))
+            # clarity of the object: how different it is from the sky (colour distance of its most distinct third)
+            # and how large it is (long side in thumbnail pixels; 24 px = 5 % of the picture width)
+            if mb.any():
+                sep = float(np.percentile(np.sqrt(d2[mb]), 70)) / 80.0
+                f["clarity"] = float(np.sqrt(min(1.0, sep) * min(1.0, L / 24.0)))
+    # a clearly lit object (much brighter than the bright part of its surround): front light, even in a dark
+    # picture (a pad under floodlights at night)
+    f["subj_lit"] = float(f.get("obj_rel", np.nan) >= 1.6)
     return f
 
 
@@ -271,9 +336,11 @@ RULES = {
     "skyglow": [("top_bottom", ">=", 60.0, 10.0), ("glare_smooth", "<=", 0.1, 0.05), ("p1", "<=", 60.0, 10.0)],
     # open sky around the object (uniform, bright): only the object shows the light -- its unlit side faces the
     # camera when it is darker than the sky right around it (client question 2026-12-10: blue sky + body)
-    "subject": [("obj_rel", "<=", 0.85, 0.05), ("sky_std", "<=", 25.0, 8.0), ("sky_v", ">=", 100.0, 20.0)],
+    "subject": [("obj_rel", "<=", 0.85, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
+                ("lit_frac", "<=", 0.12, 0.04)],                              # and no lit side brighter than the sky
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
-    "night": [("mean", "<=", 105.0, 15.0), ("bg_blob", ">=", 0.003, 0.002)],  # dark frame, strong light in the background
+    "night": [("mean", "<=", 105.0, 15.0), ("bg_blob_rel", ">=", 0.003, 0.002),  # dark frame, strong light in the
+              ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01)],         # background, object not lit up
     "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
@@ -290,7 +357,8 @@ def cues(f):
             if x is None or x != x:
                 s = 0.0
                 break
-            s = min(s, _ramp(x, thr - hw, thr + hw) if op == ">=" else _ramp(-x, -thr - hw, -thr + hw))
+            h = RAMP_SCALE * hw
+            s = min(s, _ramp(x, thr - h, thr + h) if op == ">=" else _ramp(-x, -thr - h, -thr + h))
         c[name] = s
     return c
 
@@ -318,10 +386,14 @@ def is_backlit(img_bgr, boxes=None, box_format="xyxy", thr=0.5):
 
 def rank_shots(shots, box_format="xyxy"):
     """Director helper: shots = [(img_bgr, boxes), ...] from the candidate cameras at one moment.
-    Returns (scores, order): the backlight score of every shot, and the shot indices from best lit to most backlit
-    (pick order[0]; any shot with score < 0.5 is judged not backlit)."""
-    scores = [backlight_score(im, b, box_format) for im, b in shots]
-    return scores, sorted(range(len(scores)), key=lambda i: scores[i])
+    Returns (scores, order): the backlight score of every shot, and the shot indices from best to worst: lowest
+    backlight level first (level_of), within a level the clearer object first (pick order[0]; any shot with score
+    < 0.5 is judged not backlit)."""
+    res = [analyze(im, targets_from_boxes(b, im.shape, box_format)) for im, b in shots]
+    scores = [r.score for r in res]
+    # least backlit level first; within a level the clearer object first; then the lower score
+    order = sorted(range(len(res)), key=lambda i: (res[i].level, -(res[i].clarity or 0.0), res[i].score))
+    return scores, order
 
 
 if __name__ == "__main__":       # python -m rocketrt.backlight picture.jpg [x0 y0 x1 y1]

@@ -11,7 +11,8 @@ usage: classify_backlight.py INPUT [INPUT ...] --out DIR [--targets ours|none|yo
              labels:DIR  boxes already computed: YOLO txt per picture (same stem), "cls cx cy w h [conf]" normalised
              none        no object information (CPU only; more false alarms, never fewer hits)
 Writes to DIR:
-  backlight.csv          one row per image: file, backlit (1/0), score, type, objects used, judge time, rule scores,
+  backlight.csv          one row per image: file, backlit (1/0), score, level (0-3), type, clarity, objects used,
+                         judge time, rule scores,
                          key features
   backlit/  normal/      copies of the images (video frames saved as JPEG), unless --no-copy
   sheet_backlit_NN.jpg   contact sheets (thumbnail + score + type) for a quick visual check
@@ -118,7 +119,8 @@ def main():
     t0 = time.time()
     with open(out / "backlight.csv", "w", newline="", encoding="utf-8-sig") as fo:     # BOM: opens in Excel
         wr = csv.writer(fo)
-        wr.writerow(["file", "backlit", "score", "type", "type_zh", "n_objects", "judge_ms"] + [f"rule_{k}" for k in RULES] + FEATS)
+        wr.writerow(["file", "backlit", "score", "level", "level_name", "type", "type_zh", "clarity", "n_objects", "judge_ms"]
+                    + [f"rule_{k}" for k in RULES] + FEATS)
         for n, (name, im, src) in enumerate(iter_inputs(a.inputs, a.every)):
             tg = targets(im, name)
             t1 = time.perf_counter()
@@ -126,7 +128,8 @@ def main():
             t_judge.append((time.perf_counter() - t1) * 1e3)
             lit = b.score >= a.thr
             cls = "backlit" if lit else "normal"
-            wr.writerow([name, int(lit), f"{b.score:.3f}", b.cue if lit else "", TYPES_ZH[b.cue] if lit else "",
+            wr.writerow([name, int(lit), f"{b.score:.3f}", b.level, b.level_name, b.cue if b.level else "",
+                         TYPES_ZH[b.cue] if b.level else "", "" if b.clarity is None else f"{b.clarity:.2f}",
                          sum(t.kind != "attached" for t in tg), f"{t_judge[-1]:.2f}"]
                         + [f"{b.cues[k]:.3f}" for k in RULES] + [f"{b.feats.get(k, float('nan')):.4g}" for k in FEATS])
             rows.append((name, cls))
