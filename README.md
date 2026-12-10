@@ -232,6 +232,36 @@ python tools/predict_images.py --weights weights/rocket_seg_v3r2.pt 图片.png  
 - `--no-roi`：关闭 ROI 聚焦。
 - `--fallback none` / `--relation none` / `--lockon none`：关掉对应模块，用于对比实验。
 
+### 逆光分流（先判逆光，再分路识别）
+
+每张图先判断是否逆光，再交给对应的一路：
+
+```bash
+python tools/classify_backlight.py 图片文件夹 --out 输出目录                 # 只分类：CSV + 逆光/正常两个文件夹 + 缩略图拼图
+python tools/route_images.py 图片文件夹或视频 --out 输出目录                  # 分类后识别：逆光路 / 正常路各自识别火箭
+python tools/route_images.py 图片文件夹 --out 输出目录 --backlit drop         # 把逆光图剔除，只识别正常图
+```
+
+在 Python 里接自己的模型：两路都可以是任意函数 `f(图像) -> 结果`，传 `None` 表示剔除。
+
+```python
+from rocketrt.router import BacklightRouter
+router = BacklightRouter(backlit="rocket", normal=客户自己的识别函数)   # "rocket" = 本项目的识别器
+r = router(img)        # r.route 'backlit'/'normal'，r.score 逆光分数，r.kind 逆光类型，r.output 该路的识别结果
+```
+
+- 逆光判别（`rocketrt/backlight.py`）：
+  - 先用火箭检测把箭体和尾焰抠掉，所以白色火箭和亮尾焰本身不算逆光。
+  - 再按六类规则判断，任一命中即为逆光：太阳/强光源、大面积过曝、雾化发白、夜间强光、水面反光、辉光剪影。
+  - 阈值以召回优先，`--thr` 调低会更少漏判。
+- 客户那批图（2087 张，按肉眼粗标）：逆光召回 99.5%（651/654），正常图误判为逆光 9.6%。
+  - 误报主要是升空时的大团白色尾焰烟柱，和蓝天里被太阳照亮的白云。
+  - 阈值是在同一批数据上定的，数字偏乐观。按"留一个视频来源测"估计，召回约 99.9%，误报升到 20% 多。
+- 两路的默认区别：逆光路的检测门槛更低（0.15，正常路 0.25）。
+  - 逆光剪影的火箭置信度普遍偏低。
+  - 在 test_web2 上，逆光路检出率 59.4% → 62.7%，误检 2.4% → 3.4%。
+- 速度：分流加识别约 50 ms 一张（1080p）。
+
 ### 训练与评测工具（`tools/`）
 
 训练数据不在仓库里，这些脚本用于复现和扩展。
