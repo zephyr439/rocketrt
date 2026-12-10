@@ -10,6 +10,7 @@
 !/demo.sh
 !/rocketrt/
 !/tools/
+!/docs/
 !/weights/
 /weights/*
 !/weights/rocket_seg_v3.pt
