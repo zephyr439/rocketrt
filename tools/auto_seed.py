@@ -25,9 +25,11 @@ def main():
     ap.add_argument("out")
     ap.add_argument("--min-score", type=float, default=0.75)
     ap.add_argument("--spacing", type=int, default=25)
+    ap.add_argument("--weights", default="", help="seg model (default: rocketrt.paths.seg_weights())")
     a = ap.parse_args()
     segs = json.loads(Path(a.segments).read_text())
-    det = RocketDetector(str(ROOT / "weights" / "rocket_seg_full.engine"), frame_shape=(1080, 1920), conf=0.3)
+    from rocketrt.paths import seg_weights
+    det = RocketDetector(a.weights or str(seg_weights()), frame_shape=(1080, 1920), conf=0.3)
     det.warmup((1080, 1920, 3))
     seeds, report = {"_doc": "auto-proposed from the current model; review before use"}, []
     for s in segs:

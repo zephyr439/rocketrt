@@ -30,10 +30,12 @@ def main():
     ap.add_argument("out")
     ap.add_argument("sheets")
     ap.add_argument("--per-shot", type=int, default=4)
+    ap.add_argument("--weights", default="", help="seg model (default: rocketrt.paths.seg_weights())")
     a = ap.parse_args()
     segs = json.loads(Path(a.segments).read_text())
     gd = GDino()
-    det = RocketDetector(str(ROOT / "weights" / "rocket_seg_full.engine"), frame_shape=(1080, 1920), conf=0.3)
+    from rocketrt.paths import seg_weights
+    det = RocketDetector(a.weights or str(seg_weights()), frame_shape=(1080, 1920), conf=0.3)
     det.warmup((1080, 1920, 3))
     Path(a.sheets).mkdir(parents=True, exist_ok=True)
     cands, rows, src_rows = {}, [], {}
@@ -58,7 +60,7 @@ def main():
                 cv2.rectangle(vis, (b[0], b[1]), (b[2], b[3]), COL[src], 3)
                 cv2.putText(vis, f"{k}{src}{sc:.2f}", (b[0], max(30, b[1] - 6)), 0, 1.1, COL[src], 3)
             t = cv2.resize(vis, (480, 270))
-            cv2.putText(t, f"{s['id'].replace('t2_', '')}#{i}", (4, 18), 0, 0.6, (0, 0, 255), 2)
+            cv2.putText(t, f"{s['id'].replace('t2_', '').replace('t3_', '')}#{i}", (4, 18), 0, 0.6, (0, 0, 255), 2)
             tiles.append(t)
         tiles += [np.zeros_like(tiles[0])] * (a.per_shot - len(tiles))
         src_rows.setdefault(s["source"], []).append(np.hstack(tiles))
