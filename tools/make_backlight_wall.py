@@ -2,7 +2,12 @@
 as a director's multi-camera view would be. Every tile: the picture, the object box (our detector standing in for
 the client's YOLO), verdict + score + type, CPU time of the judgement, and a 10 s history strip.
 
-usage: make_backlight_wall.py [--out outputs/backlight/wall/backlight_wall.mp4] [--seconds 40]
+usage: make_backlight_wall.py [--videos V1 V2 ... V9] [--targets ours|none|yolo:W] [--out wall.mp4] [--seconds 40]
+                              [--font font.ttc]
+  --videos   up to 9 videos (looped to --seconds); default: the demo set below (local data/ clips)
+  --targets  where the object box comes from: ours (our rocket model, GPU; stands in for the client's YOLO),
+             yolo:WEIGHTS (any ultralytics model), none (no box)
+  --font     a font with Chinese glyphs (default: first found of msyh / Noto CJK / WenQuanYi)
 """
 import argparse
 import collections
@@ -18,9 +23,11 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from rocketrt.backlight import TYPES_ZH, Target, analyze  # noqa: E402
-from rocketrt.targets import OurRocketTargets  # noqa: E402
+from rocketrt.targets import make_targets  # noqa: E402
 
-FONT = "/home/zephyr/.fonts/msyh.ttc"
+FONTS = [Path.home() / ".fonts/msyh.ttc", Path("C:/Windows/Fonts/msyh.ttc"), Path("/mnt/c/Windows/Fonts/msyh.ttc"),
+         Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"), Path("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
+         Path("/usr/share/fonts/truetype/wqy/wqy-microhei.ttc"), Path("/System/Library/Fonts/PingFang.ttc")]
 FFMPEG = str(Path(sys.executable).parent / "ffmpeg")
 TW, TH, HEAD, FPS = 640, 360, 56, 25
 SEEN, UNSEEN, FIXED = "调规则时用过", "从没见过", "没见过·漏判后补了规则"
@@ -88,14 +95,21 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", default=str(ROOT / "outputs/backlight/wall/backlight_wall.mp4"))
     ap.add_argument("--seconds", type=float, default=40.0)
+    ap.add_argument("--videos", nargs="*", default=None)
+    ap.add_argument("--targets", default="ours")
+    ap.add_argument("--font", default="")
     a = ap.parse_args()
     Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     cv2.setNumThreads(1)
-    tg = OurRocketTargets()
-    readers = [TileReader(s) for _, _, s in TILES]
-    hist = [collections.deque(maxlen=10 * FPS) for _ in TILES]
-    stats = [collections.Counter() for _ in TILES]
-    f_title, f_small, f_status, f_head = (ImageFont.truetype(FONT, s) for s in (21, 15, 22, 22))
+    tiles = [(Path(v).stem, "", [(Path(v), 0, None)]) for v in a.videos[:9]] if a.videos else TILES
+    font = a.font or next((str(f) for f in FONTS if f.exists()), None)
+    if font is None:
+        sys.exit("no font with Chinese glyphs found; pass --font")
+    tg = make_targets(a.targets)
+    readers = [TileReader(s) for _, _, s in tiles]
+    hist = [collections.deque(maxlen=10 * FPS) for _ in tiles]
+    stats = [collections.Counter() for _ in tiles]
+    f_title, f_small, f_status, f_head = (ImageFont.truetype(font, s) for s in (21, 15, 22, 22))
     W, H = 3 * TW, HEAD + 3 * TH
     enc = subprocess.Popen([FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
                             "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-crf", "20", "-preset", "medium",
@@ -105,7 +119,7 @@ def main():
     for k in range(n_out):
         canvas = np.zeros((H, W, 3), np.uint8)
         texts = []
-        for i, ((title, tag, _), rd) in enumerate(zip(TILES, readers)):
+        for i, ((title, tag, _), rd) in enumerate(zip(tiles, readers)):
             im = rd.frame(k / FPS)
             r0, c0 = HEAD + (i // 3) * TH, (i % 3) * TW
             if im is None:
@@ -129,12 +143,13 @@ def main():
                 strip[:, 10 * FPS - len(hs) + j] = (40, 40, 235) if v else (60, 200, 60)
             tile[TH - 6:TH] = cv2.resize(strip, (TW, 6), interpolation=cv2.INTER_NEAREST)
             cv2.rectangle(tile, (0, 0), (TW - 1, TH - 7), col, 5 if lit else 2)
-            lw = int(f_title.getlength(title) + f_small.getlength(f"【{tag}】") + 24)
+            tagtxt = f"【{tag}】" if tag else ""
+            lw = int(f_title.getlength(title) + (f_small.getlength(tagtxt) if tag else 0) + 24)
             cv2.rectangle(tile, (6, 6), (6 + lw, 38), (15, 15, 15), -1)
             canvas[r0:r0 + TH, c0:c0 + TW] = tile
             status = (f"逆光  {b.score:.2f}  {TYPES_ZH.get(b.cue, b.cue)}" if lit else f"正常  {b.score:.2f}")
             texts += [((c0 + 12, r0 + 8), title, f_title, (255, 255, 255)),
-                      ((c0 + 20 + int(f_title.getlength(title)), r0 + 13), f"【{tag}】", f_small,
+                      ((c0 + 20 + int(f_title.getlength(title)), r0 + 13), tagtxt, f_small,
                        (150, 220, 255) if tag == SEEN else (255, 200, 120)),
                       ((c0 + 12, r0 + TH - 37), status, f_status, col[::-1]),
                       ((c0 + TW - 150, r0 + TH - 32), f"判别 {ms:.1f} ms", f_small, (200, 200, 200))]
@@ -150,7 +165,7 @@ def main():
             print(f"  {k + 1}/{n_out} frames, {(time.time() - t_start) / (k + 1):.2f} s per output frame", flush=True)
     enc.stdin.close()
     enc.wait()
-    for (title, tag, _), c in zip(TILES, stats):
+    for (title, tag, _), c in zip(tiles, stats):
         tot = sum(c.values())
         print(f"{title:22s} {tag:12s} backlit {100 * c['backlit'] / max(1, tot):5.1f}% of {tot} frames")
     print(a.out)

@@ -211,9 +211,13 @@ python -m rocketrt.backlight 图片.jpg 812 140 905 620     # 打印 backlit / s
 python tools/classify_backlight.py 图片文件夹 --out 输出目录 --targets labels:客户框目录
 python tools/classify_backlight.py 图片文件夹或视频 --out 输出目录 --targets yolo:客户模型.pt --classes 0
 
-# 九宫格演示视频：9 路同时播放，逐帧显示判定、分数、类型和耗时
-python tools/make_backlight_wall.py --out 演示.mp4
+# 九宫格演示视频：最多 9 路同时播放，逐帧显示判定、分数、类型和耗时
+python tools/make_backlight_wall.py --videos 机位1.mp4 机位2.mp4 机位3.mp4 --targets yolo:客户模型.pt --out 演示.mp4
 ```
+
+- `--targets` 可以是 `yolo:权重文件`、`ours` 或 `none`。
+- 不给 `--videos` 时，使用开发时的 9 段演示素材，这些素材不在仓库里。
+- 画面上的中文需要中文字体：脚本会自动找系统里的微软雅黑、Noto CJK 或文泉驿，也可以用 `--font` 指定。
 
 **分流（可选）**：判完逆光后，交给不同的识别器处理，代码在 `rocketrt/router.py`。
 
