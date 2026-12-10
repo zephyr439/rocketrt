@@ -62,13 +62,15 @@ def main():
     ap.add_argument("--backlit", default="rocket", choices=["rocket", "drop"])
     ap.add_argument("--normal", default="rocket", choices=["rocket", "drop"])
     ap.add_argument("--every", type=float, default=1.0)
+    ap.add_argument("--targets", default="ours", help="where the object is, for the backlight judgement: ours | none | "
+                    "yolo:WEIGHTS | labels:DIR (see tools/classify_backlight.py)")
     ap.add_argument("--max-sheet", type=int, default=240)
     a = ap.parse_args()
     out = Path(a.out)
     for d in ("backlit", "normal"):
         (out / d).mkdir(parents=True, exist_ok=True)
     router = BacklightRouter(backlit=None if a.backlit == "drop" else "rocket",
-                             normal=None if a.normal == "drop" else "rocket", thr=a.thr)
+                             normal=None if a.normal == "drop" else "rocket", thr=a.thr, targets=a.targets)
     tiles = {"backlit": [], "normal": []}
     n = {"backlit": 0, "normal": 0}
     t0 = time.time()
@@ -77,7 +79,7 @@ def main():
         wr.writerow(["file", "route", "backlight_score", "backlight_type", "type_zh", "dropped", "n_rockets",
                      "best_score", "x0", "y0", "x1", "y1", "nose_x", "nose_y", "tail_x", "tail_y"])
         for k, (name, im, _) in enumerate(iter_inputs(a.inputs, a.every)):
-            r = router(im)
+            r = router(im, name=name)
             n[r.route] += 1
             bodies = [d for d in (r.output or []) if d["kind"] != "plume"]
             fj.write(json.dumps({"file": name, "route": r.route, "backlight_score": r.score, "backlight_type": r.kind,

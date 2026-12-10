@@ -10,9 +10,10 @@
 A branch is any callable f(img_bgr) -> result, e.g. the client's own recognizer for normally lit pictures, or None to
 drop the picture (r.dropped = True, r.output = None) -- "identify or remove backlit images".
 
-The classifier masks the rocket and its exhaust with the rocket detector before looking for backlight (a white
-rocket or a bright plume is not backlight). A RocketRecognizer branch reuses those detections, so a routed picture
-costs one detector pass (about 50 ms per 1080p picture on the RTX 4080 laptop, classification included).
+Where the object is (for the backlight judgement) comes from a pluggable source (rocketrt.targets): our rocket model
+(default; a RocketRecognizer branch then reuses its detections: one detector pass, about 50 ms per 1080p picture on
+the RTX 4080 laptop), any YOLO model, the caller's own boxes (router(img, boxes)), or nothing. The judgement itself
+is CPU only, about 3 ms.
 Thresholds are recall first: a normal picture sent to the backlit branch is still recognised there, a backlit
 picture sent to a normal-light recognizer is the costly mistake.
 """
@@ -21,9 +22,9 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-from .backlight import TYPES_ZH, analyze
+from .backlight import TYPES_ZH, Target, analyze, targets_from_boxes
+from .targets import OurRocketTargets, SharedRocketDetector, detect_rocket, make_targets
 
-DET_SHAPE = (1080, 1920)      # the TensorRT engines have a fixed input size; other pictures are resized to it
 # recogniser settings per lighting: a backlit rocket is a low-contrast silhouette and scores lower (Progress 96 at
 # sunset: 0.4-0.7, normal light 0.8-0.9), so the backlit branch accepts weaker detections
 PROFILES = {"normal": {"conf": 0.25}, "backlit": {"conf": 0.15}}
@@ -43,33 +44,6 @@ class Routed:
         return TYPES_ZH.get(self.kind, "")
 
 
-class _SharedDetector:
-    """One rocket detector for the classifier and every RocketRecognizer branch (runs at the lowest threshold any
-    user needs; each user filters by its own)."""
-    _inst = {}
-
-    @classmethod
-    def get(cls, weights=None, conf=0.15):
-        from .paths import seg_weights
-        w = str(weights or seg_weights())
-        floor = min(min(p["conf"] for p in PROFILES.values()), conf)
-        d = cls._inst.get(w)
-        if d is None or d.conf > floor:
-            from .detector import RocketDetector
-            d = RocketDetector(w, frame_shape=DET_SHAPE, conf=floor)
-            cls._inst[w] = d
-        return d
-
-
-def _detect(det, img):
-    """Detections in the coordinates of img (resized to DET_SHAPE for the engine and scaled back)."""
-    from .geometry import LazyGray
-    h, w = img.shape[:2]
-    im = img if (h, w) == DET_SHAPE else cv2.resize(img, DET_SHAPE[::-1], interpolation=cv2.INTER_AREA)
-    dets = det(im, LazyGray(im))
-    return im, dets, np.array([w / DET_SHAPE[1], h / DET_SHAPE[0]], np.float32)
-
-
 class RocketRecognizer:
     """Rocket body (+ exhaust) recognition on one picture, with the settings of a lighting profile.
     Returns a list of dicts in picture coordinates, best first:
@@ -79,13 +53,13 @@ class RocketRecognizer:
     def __init__(self, weights=None, profile="normal", conf=None):
         self.weights = weights
         self.conf = PROFILES[profile]["conf"] if conf is None else conf
-        self.det = _SharedDetector.get(weights, self.conf)
+        self.det = SharedRocketDetector.get(weights, self.conf)
 
     def __call__(self, img, _shared=None):
         if _shared is not None and _shared[0] is self.det:
             _, dets, s = _shared[1:]
         else:
-            _, dets, s = _detect(self.det, img)
+            _, dets, s = detect_rocket(self.det, img)
         out = []
         for d in sorted(dets, key=lambda d: -d.score):
             if d.score < self.conf:
@@ -100,31 +74,35 @@ class RocketRecognizer:
 
 
 class BacklightRouter:
-    def __init__(self, backlit="rocket", normal="rocket", thr=0.5, weights=None, use_detector=True):
-        """backlit / normal: a callable f(img) -> result, None (drop the picture) or "rocket" (RocketRecognizer
-        with that branch's profile). thr: backlight score threshold (lower -> fewer backlit pictures missed)."""
+    def __init__(self, backlit="rocket", normal="rocket", thr=0.5, weights=None, targets="ours"):
+        """backlit / normal: a callable f(img) -> result, None (drop the picture) or "rocket" (our recognizer with
+        that branch's profile). thr: backlight score threshold (lower -> fewer backlit pictures missed).
+        targets: where the object is, for the backlight judgement -- "ours" (our rocket model), "none",
+        "yolo:WEIGHTS" (any ultralytics model, e.g. the client's), "labels:DIR", or a callable f(img, name) ->
+        Target list (rocketrt.targets). Boxes passed to __call__ override it."""
         self.thr = thr
         self.branches = {
             "backlit": RocketRecognizer(weights, "backlit") if backlit == "rocket" else backlit,
             "normal": RocketRecognizer(weights, "normal") if normal == "rocket" else normal}
-        self.det = _SharedDetector.get(weights, min(PROFILES[p]["conf"] for p in PROFILES)) if use_detector else None
+        self.targets = make_targets(targets, weights=weights) if isinstance(targets, str) or targets is None else targets
 
-    def classify(self, img):
-        """(Backlight result, shared detections or None) -- no branch is called."""
-        if self.det is None:
-            return analyze(img), None
-        im, dets, s = _detect(self.det, img)
-        # the classifier's statistics were taken on 1080p frames with detections >= 0.3
-        return analyze(im, [d for d in dets if d.score >= 0.3]), (self.det, im, dets, s)
+    def classify(self, img, boxes=None, name=None, box_format="xyxy"):
+        """Backlight result only (no branch called). boxes: the object's box(es) if the caller has them."""
+        if boxes is not None:
+            t = boxes if boxes and isinstance(boxes[0], Target) else targets_from_boxes(boxes, img.shape, box_format)
+        else:
+            t = self.targets(img, name)
+        return analyze(img, t)
 
-    def __call__(self, img):
-        b, shared = self.classify(img)
+    def __call__(self, img, boxes=None, name=None, box_format="xyxy"):
+        b = self.classify(img, boxes, name, box_format)
         route = "backlit" if b.score >= self.thr else "normal"
         fn = self.branches[route]
         r = Routed(route=route, score=round(b.score, 3), kind=b.cue if route == "backlit" else "", cues=b.cues)
         if fn is None:
             r.dropped = True
         elif isinstance(fn, RocketRecognizer):
+            shared = self.targets.last if isinstance(self.targets, OurRocketTargets) and boxes is None else None
             r.output = fn(img, shared)
         else:
             r.output = fn(img)

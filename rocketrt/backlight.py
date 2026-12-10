@@ -1,19 +1,29 @@
-"""Image-level backlight detection: is this picture backlit (light source behind / near the subject, glare, veiling
-haze, silhouette, specular glint), or normally lit?
+"""Is the photographed object backlit?  Fast CPU judgement (about 2-3 ms per 1080p picture, one thread), any object
+(rocket today, aircraft etc. later), from the picture plus where the object is (a detection box from any detector).
 
-Why a separate module: rocketrt.exposure types every frame for the tracker and flags anything with a large clipped
-area. On normally lit launch footage (Qianfan 01: green hills, white exhaust, white tower) it flagged 100 % of the
-frames, because a bright exhaust plume or white concrete is not backlight. Here each cue measures backlight itself:
-  sun      a compact clipped light source with a wide glow around it (exhaust and white surfaces have sharp edges
-           and no halo)
-  glare    a large smooth bright gradient (veiling glare / lens bloom), even when the source is just outside the frame
-  haze     lifted black level + low contrast + low colour (washed-out picture)
-  silh     dark silhouette against a much brighter sky (dark subject region bordering bright background)
-  glint    dense small specular specks (sun on water)
-The decision uses the per-type rules in RULES (glint / night / haze / sun / sky / glow, any one fires -> backlit); each
-gives a score in [0, 1] with 0.5 on its threshold, the backlight score is the largest. Operating point chosen for
-recall (a missed backlit image costs more than a normal image sent to the backlight path).
-About 2-3 ms per image on a 480-px thumbnail (CPU).
+    from rocketrt.backlight import is_backlit, backlight_score
+    is_backlit(img_bgr, box)                 # -> bool;  box = (x0, y0, x1, y1) pixels, a list of boxes, or None
+    is_backlit(img_bgr, yolo_xywhn, box_format="xywhn")      # YOLO normalised centre / size
+    backlight_score(img_bgr, box)            # -> 0..1 (>= 0.5 backlit); rank candidate cameras, lowest = best lit
+
+Use case: several cameras see the object at the same moment; the director prefers a shot where the object is NOT
+backlit. Operating point: recall first (a backlit shot judged normal is the costly mistake).
+
+How: everything is measured on a 480-px thumbnail. The object box (and light the object makes itself: a rocket's
+exhaust: clipped regions touching the box, small or streak-shaped -- never a compact sun blob) is masked out, so a white object or a bright
+plume is not mistaken for backlight. Then per-type rules (RULES), any one firing -> backlit:
+  sun    soft, low-contrast picture with a clipped light source in the background
+  sky    a large part (>= 15 %) of the background clipped white (over-exposed sky the object stands in)
+  haze   washed out: lifted black level and little colour (veiling glare)
+  night  dark picture with a strong light in the background
+  glint  dense specular specks (sun glitter on water)
+  glow   dark object / ground under a bright, smooth sky (silhouette at dawn / dusk)
+Each rule gives a score in [0, 1] (0.5 on its threshold); the backlight score is the largest.
+Thresholds: chosen on the client set + test_web2 / test_web frames (coarse labels data/backlight_labels.json) so that
+each rule keeps >= 95 % of its own type while firing as rarely as possible on normal frames.
+
+Why not rocketrt.exposure: it types every frame for the tracker and flags any large clipped area -- on normally lit
+launch footage (Qianfan 01: green hills, white exhaust, white tower) 100 % of the frames.
 """
 from dataclasses import dataclass, field
 
@@ -21,139 +31,206 @@ import cv2
 import numpy as np
 
 THUMB_W = 480
+# light the object makes itself, when only a box is given: a clipped region touching the box counts as the object's
+# if it is a streak (exhaust plume: long / short axis >= ATTACH_ELONG) of at most ATTACH_ELONG_MAX box areas, or a tiny
+# speck (<= ATTACH_MAX box areas). A compact blob there is the sun right behind the object -- never masked.
+ATTACH_MAX = 0.1
+ATTACH_ELONG_MAX = 12.0
+ATTACH_ELONG = 2.0
 _TOPHAT_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 
 
 @dataclass
 class Backlight:
-    score: float                 # 0..1, max over cues
-    cue: str                     # strongest cue
+    score: float                 # 0..1, max over the rules
+    cue: str                     # strongest rule
     cues: dict = field(default_factory=dict)
     feats: dict = field(default_factory=dict)
 
+    @property
+    def backlit(self):
+        return self.score >= 0.5
+
     def is_backlit(self, thr=0.5):
         return self.score >= thr
+
+
+@dataclass
+class Target:
+    """Where the object is -- any kind of object, from any detector.
+    box: (x0, y0, x1, y1) in picture pixels. poly: optional outline (N x 2 px), more precise than the box.
+    kind: "target" = the object; "attached" = light the object makes itself (rocket exhaust, landing lights): masked
+    out like the object, but not the subject of the silhouette measure."""
+    box: tuple
+    poly: object = None
+    kind: str = "target"
+    score: float = 1.0
+
+
+def targets_from_dets(dets):
+    """rocketrt.detector Det list -> Target list (body = target, exhaust = attached)."""
+    out = []
+    for d in dets:
+        pts = d.poly if d.poly is not None and not isinstance(d.poly, tuple) and len(d.poly) >= 3 else d.axis.obb
+        out.append(Target(box=tuple(float(v) for v in d.box), poly=np.asarray(pts, np.float32),
+                          kind="attached" if d.kind == "plume" else "target", score=float(d.score)))
+    return out
+
+
+def targets_from_boxes(boxes, shape=None, fmt="xyxy", scores=None):
+    """Boxes from any detector -> Target list. boxes: one box or a list. fmt: "xyxy" pixels, "xywh" pixels
+    (top-left + size), or "xywhn" (YOLO normalised centre + size; needs shape = picture (h, w))."""
+    if boxes is None:
+        return []
+    boxes = list(boxes)
+    if boxes and np.isscalar(boxes[0]):
+        boxes = [boxes]
+    out = []
+    for k, b in enumerate(boxes):
+        b = [float(v) for v in b[:4]]
+        if fmt == "xywh":
+            b = [b[0], b[1], b[0] + b[2], b[1] + b[3]]
+        elif fmt == "xywhn":
+            h, w = shape[:2]
+            b = [(b[0] - b[2] / 2) * w, (b[1] - b[3] / 2) * h, (b[0] + b[2] / 2) * w, (b[1] + b[3] / 2) * h]
+        out.append(Target(box=tuple(b), score=1.0 if scores is None else float(scores[k])))
+    return out
 
 
 def _ramp(x, lo, hi):
     return float(np.clip((x - lo) / (hi - lo), 0.0, 1.0))
 
 
-def features(img_bgr):
-    h, w = img_bgr.shape[:2]
-    sc = THUMB_W / w
-    small = cv2.resize(img_bgr, (THUMB_W, max(8, int(h * sc))), interpolation=cv2.INTER_AREA)
-    g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    H, W = g.shape
-    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
-    p = np.percentile(g, [1, 5, 25, 50, 75, 95, 99])
-    f = {"p1": p[0], "p5": p[1], "p25": p[2], "p50": p[3], "p75": p[4], "p95": p[5], "p99": p[6],
-         "mean": float(g.mean()), "std": float(g.std())}
-    f["sat"] = float((g >= 235).mean())
-    f["colour"] = float(hsv[..., 1].mean())                       # mean saturation (0..255)
-    # local contrast: mean gradient magnitude relative to the brightness spread
-    gx, gy = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
-    mag = np.sqrt(gx * gx + gy * gy)
+def _thumb(img):
+    h, w = img.shape[:2]
+    while w >= 2 * THUMB_W:              # exact halving: bilinear at 1/2 is a 2x2 box average, ~10x cheaper than AREA
+        img = cv2.resize(img, (w // 2, h // 2), interpolation=cv2.INTER_LINEAR)
+        h, w = img.shape[:2]
+    if w == THUMB_W:
+        return img
+    return cv2.resize(img, (THUMB_W, max(8, round(h * THUMB_W / w))), interpolation=cv2.INTER_AREA)
+
+
+def _cc(mask):
+    # BBDT: same components as the default, ~3x faster here
+    return cv2.connectedComponentsWithStatsWithAlgorithm(mask, 8, cv2.CV_32S, cv2.CCL_BBDT)
+
+
+def _pct(hist_cum, n, q):
+    return float(np.searchsorted(hist_cum, q * n))
+
+
+def measure(img_bgr, targets=None, attached="auto"):
+    """All features the rules use (plus a few object-centred ones for inspection). targets: Target list, Det list
+    or None. attached="auto": with plain boxes (no "attached" region given), clipped regions touching the object box
+    and streak-shaped are taken as the object's own light (a rocket's exhaust); see ATTACH_*."""
+    if targets and not isinstance(targets[0], Target):
+        targets = targets_from_dets(targets)
+    targets = targets or []
+    h0, w0 = img_bgr.shape[:2]
+    small = _thumb(img_bgr)
+    H, W = small.shape[:2]
+    sc = W / w0
+    g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    gf = g.astype(np.float32)
+    cum = np.cumsum(np.bincount(g.ravel(), minlength=256))
+    n = g.size
+    f = {"p1": _pct(cum, n, 0.01), "p5": _pct(cum, n, 0.05), "p50": _pct(cum, n, 0.50), "p75": _pct(cum, n, 0.75),
+         "p95": _pct(cum, n, 0.95), "mean": float(gf.mean())}
+    f["colour"] = float(cv2.mean(cv2.cvtColor(small, cv2.COLOR_BGR2HSV))[1])        # mean saturation (0..255)
+    mag = cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3))
     f["contrast"] = float(mag.mean())
-    # --- light source with a glow: compact clipped blob, and how bright its surrounding ring is
-    sat = (g >= 245).astype(np.uint8)
-    f["sun_r"] = f["halo"] = f["sun_round"] = 0.0
-    n, _, st, cents = cv2.connectedComponentsWithStats(sat, connectivity=8)
-    best = None
-    for i in range(1, n):
-        a = st[i, cv2.CC_STAT_AREA]
-        if a < 6:
-            continue
-        bw, bh = st[i, cv2.CC_STAT_WIDTH], st[i, cv2.CC_STAT_HEIGHT]
-        round_ = a / float(max(bw, bh) ** 2 * np.pi / 4 + 1e-6)          # 1 for a disc, small for a streak
-        r = 0.5 * max(bw, bh)
-        cx, cy = cents[i]
-        # ring between 1.5 r and 4 r around the blob (clipped to the frame)
-        yy, xx = np.ogrid[:H, :W]
-        d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2)
-        ring = (d >= max(1.5 * r, r + 3)) & (d <= max(4.0 * r, r + 12))
-        if ring.sum() < 20:
-            continue
-        rv = g[ring]
-        halo = float((np.median(rv) - p[3]) / max(255.0 - p[3], 1.0))    # ring brightness above the picture median
-        s = halo * min(1.0, round_ / 0.5)
-        if best is None or s > best[0]:
-            best = (s, r / W, halo, round_)
-    if best is not None:
-        f["sun_r"], f["halo"], f["sun_round"] = best[1], best[2], best[3]
-    # --- veiling glare: a large, smooth, bright gradient (blur heavily, look at the brightest smooth region)
-    bl = cv2.GaussianBlur(g, (0, 0), sigmaX=W / 12)
-    f["glare_peak"] = float(bl.max())
-    f["glare_span"] = float(bl.max() - np.percentile(bl, 20))
-    f["glare_smooth"] = float(mag[bl >= np.percentile(bl, 90)].mean() / (f["contrast"] + 1e-6))  # <1: smooth bright area
-    # --- silhouette: dark pixels next to bright sky
-    dark = g < max(45.0, p[1] + 10)
-    bright = g > max(180.0, p[4])
-    dd = cv2.dilate(dark.astype(np.uint8), np.ones((5, 5), np.uint8)) > 0
-    f["dark"] = float(dark.mean())
-    f["bright"] = float(bright.mean())
-    f["silh_edge"] = float((dd & bright).mean())
-    f["top_bottom"] = float(g[: H // 3].mean() - g[2 * H // 3:].mean())
-    # --- specular glint (as rocketrt.exposure)
-    th = cv2.morphologyEx(g.astype(np.uint8), cv2.MORPH_TOPHAT, _TOPHAT_K)
-    spk = ((th > 40) & (g >= max(p[5], 160))).astype(np.uint8)
-    n2, _, st2, _ = cv2.connectedComponentsWithStats(spk, connectivity=8)
-    f["glint"] = float((st2[1:, cv2.CC_STAT_AREA] <= 12).sum() / g.size * 1e4) if n2 > 1 else 0.0
-    return f
+    # smooth bright area (veiling glow): large-scale blur on a 1/8 image, gradient inside its brightest 10 %
+    tiny = cv2.resize(gf, (max(4, W // 8), max(4, H // 8)), interpolation=cv2.INTER_AREA)
+    tb = cv2.GaussianBlur(tiny, (0, 0), sigmaX=W / 96)
+    bl = cv2.resize(tb, (W, H), interpolation=cv2.INTER_LINEAR)
+    f["glare_smooth"] = float(mag[bl >= np.percentile(tb, 90) - 1e-3].mean() / (f["contrast"] + 1e-6))
+    f["bright"] = float((g > max(180.0, f["p75"])).mean())
+    f["top_bottom"] = float(gf[: H // 3].mean() - gf[2 * H // 3:].mean())
+    th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, _TOPHAT_K)
+    spk = ((th > 40) & (g >= max(f["p95"], 160))).astype(np.uint8)
+    n2, _, st2, _ = _cc(spk)
+    f["glint"] = float((st2[1:, cv2.CC_STAT_AREA] <= 12).sum() / n * 1e4) if n2 > 1 else 0.0
 
+    # ---- the object and its own light are not background
+    def region(t):
+        m = np.zeros((H, W), np.uint8)
+        if t.poly is not None and len(t.poly) >= 3:
+            cv2.fillPoly(m, [np.round(np.asarray(t.poly, np.float32) * sc).astype(np.int32)], 1)
+        else:
+            x0, y0, x1, y1 = (np.asarray(t.box, np.float32) * sc).round().astype(int)
+            cv2.rectangle(m, (max(0, x0), max(0, y0)), (min(W - 1, x1), min(H - 1, y1)), 1, -1)
+        return m
 
-def subject_features(img_bgr, dets):
-    """Features that use the detected rocket (rocketrt.detector Det list, full-frame coordinates).
-
-    The bright things in a normally lit launch picture are usually the exhaust and the (white) rocket itself, so they
-    are masked out before looking for light sources / clipped sky in the BACKGROUND; and a backlit rocket is darker
-    than its surroundings (silhouette), a front-lit one is not."""
-    h, w = img_bgr.shape[:2]
-    sc = THUMB_W / w
-    small = cv2.resize(img_bgr, (THUMB_W, max(8, int(h * sc))), interpolation=cv2.INTER_AREA)
-    g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY).astype(np.float32)
-    H, W = g.shape
-    body = np.zeros((H, W), np.uint8)
-    exh = np.zeros((H, W), np.uint8)
-    bodies = [d for d in dets if d.kind != "plume"]
-    for d in dets:
-        pts = d.poly if d.poly is not None and not isinstance(d.poly, tuple) and len(d.poly) >= 3 else d.axis.obb
-        cv2.fillPoly(exh if d.kind == "plume" else body, [np.round(np.asarray(pts) * sc).astype(np.int32)], 1)
-    k = max(3, int(0.01 * W) | 1)
-    obj = cv2.dilate(((body | exh) > 0).astype(np.uint8), np.ones((k, k), np.uint8)) > 0
-    bg = ~obj
-    f = {"has_body": float(bool(bodies)), "has_exh": float(exh.any())}
+    objs = [t for t in targets if t.kind != "attached"]
+    obj = np.zeros((H, W), np.uint8)
+    for t in targets:
+        obj |= region(t)
+    if targets:
+        k = max(3, int(0.01 * W) | 1)
+        obj = cv2.dilate(obj, np.ones((k, k), np.uint8))
+    f["has_obj"] = float(bool(objs))
+    f["has_attached"] = float(any(t.kind == "attached" for t in targets))
+    if attached == "auto" and objs and not f["has_attached"]:
+        clip = ((g >= 235) & (obj == 0)).astype(np.uint8)
+        n0, lab0, st0, _ = _cc(clip)
+        if n0 > 1:
+            near = np.zeros((H, W), np.uint8)
+            amax = amax_streak = 0.0
+            for t in objs:
+                x0, y0, x1, y1 = np.asarray(t.box, np.float32) * sc
+                m = 0.15 * max(x1 - x0, y1 - y0, 4.0)
+                cv2.rectangle(near, (int(max(0, x0 - m)), int(max(0, y0 - m))),
+                              (int(min(W - 1, x1 + m)), int(min(H - 1, y1 + m))), 1, -1)
+                amax += ATTACH_MAX * max(1.0, (x1 - x0) * (y1 - y0))
+                amax_streak += ATTACH_ELONG_MAX * max(1.0, (x1 - x0) * (y1 - y0))
+            touch = np.unique(lab0[(near > 0) & (clip > 0)])
+            keep = []
+            for l in touch[touch > 0]:
+                a = st0[l, cv2.CC_STAT_AREA]
+                if a <= amax or a < 3:                 # a speck next to the object: its own highlight
+                    keep.append(l)
+                elif a <= amax_streak:
+                    # larger: only a streak (exhaust plume) is the object's; a compact blob is the sun / a light
+                    # source right behind the object -- the most backlit case of all, never masked
+                    x, y, bw, bh = st0[l, :4]
+                    yy, xx = np.nonzero(lab0[y:y + bh, x:x + bw] == l)
+                    ev = np.linalg.eigvalsh(np.cov(np.stack([xx, yy]).astype(np.float32)))
+                    if ev[1] >= ATTACH_ELONG ** 2 * max(ev[0], 1e-6):
+                        keep.append(l)
+            touch = np.array(keep, np.int32)
+            if len(touch):
+                lut = np.zeros(n0, np.uint8)
+                lut[touch] = 1
+                obj |= lut[lab0]
+                f["has_attached"] = 1.0
+    bg = obj == 0
     gb = g[bg] if bg.any() else g.ravel()
     f["bg_sat"] = float((gb >= 235).mean())
-    f["bg_p95"] = float(np.percentile(gb, 95))
-    f["bg_p50"] = float(np.percentile(gb, 50))
-    f["obj_frac"] = float(obj.mean())
-    # largest clipped region of the background (sun / glare), as a fraction of the picture
     sat = ((g >= 245) & bg).astype(np.uint8)
-    n, _, st, cents = cv2.connectedComponentsWithStats(sat, connectivity=8)
-    f["bg_blob"] = float(st[1:, cv2.CC_STAT_AREA].max() / g.size) if n > 1 else 0.0
+    n3, _, st3, cen3 = _cc(sat)
+    f["bg_blob"] = float(st3[1:, cv2.CC_STAT_AREA].max() / n) if n3 > 1 else 0.0
+    # object-centred (informative, not used by the rules yet): surround minus object brightness, clipped surround,
+    # distance of the largest clipped background blob in object sizes
     f["silh"] = f["ring_sat"] = f["src_dist"] = np.nan
-    if bodies:
-        b = max(bodies, key=lambda d: d.score)
-        bm = np.zeros((H, W), np.uint8)
-        pts = b.poly if b.poly is not None and not isinstance(b.poly, tuple) and len(b.poly) >= 3 else b.axis.obb
-        cv2.fillPoly(bm, [np.round(np.asarray(pts) * sc).astype(np.int32)], 1)
-        L = max(4.0, b.axis.length * sc)
-        kk = max(3, int(0.6 * L) | 1)
-        ring = (cv2.dilate(bm, np.ones((kk, kk), np.uint8)) > 0) & bg
+    if objs:
+        b = max(objs, key=lambda t: t.score)
+        x0, y0, x1, y1 = np.asarray(b.box, np.float32) * sc
+        L = max(4.0, float(max(x1 - x0, y1 - y0)))
+        m = 0.6 * L
+        X0, Y0, X1, Y1 = int(max(0, x0 - m)), int(max(0, y0 - m)), int(min(W, x1 + m + 1)), int(min(H, y1 + m + 1))
+        bm = region(b)[Y0:Y1, X0:X1] > 0
+        ring = bg[Y0:Y1, X0:X1]
+        gw = g[Y0:Y1, X0:X1]
         if bm.any() and ring.sum() > 10:
-            f["silh"] = float(np.median(g[ring]) - np.median(g[bm > 0]))     # >0: background brighter than the rocket
-            f["ring_sat"] = float((g[ring] >= 235).mean())
-        if n > 1:
-            i = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
-            f["src_dist"] = float(np.linalg.norm(cents[i] - b.axis.center * sc) / L)   # light source to rocket, lengths
+            f["silh"] = float(np.median(gw[ring]) - np.median(gw[bm]))
+            f["ring_sat"] = float((gw[ring] >= 235).mean())
+        if n3 > 1:
+            i = 1 + int(np.argmax(st3[1:, cv2.CC_STAT_AREA]))
+            f["src_dist"] = float(np.hypot(cen3[i][0] - (x0 + x1) / 2, cen3[i][1] - (y0 + y1) / 2) / L)
     return f
 
 
-# Per-type rules, recall first (a missed backlit image costs more than a normal one sent down the backlight path).
-# Each rule is an AND of feature thresholds; the image is backlit if ANY rule fires. Thresholds were chosen on the
-# client set + test_web2 / test_web frames (outputs/backlight, coarse labels data/backlight_labels.json) so that each
-# rule keeps >= 95 % of its own type while firing as rarely as possible on normal frames.
 #   (feature, ">=" or "<=", threshold, ramp half-width)    score 0.5 exactly at the threshold
 RULES = {
     "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
@@ -161,32 +238,63 @@ RULES = {
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
     "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004)],  # soft picture + clipped light source
     "sky":   [("bg_sat", ">=", 0.15, 0.05)],                                  # >= 15 % of the background clipped white
-    "glow":  [("p1", "<=", 54.0, 10.0), ("bright", "<=", 0.137, 0.05),       # dark subject under a glowing sky:
-              ("top_bottom", ">=", 20.0, 8.0), ("glare_smooth", ">=", 0.65, 0.08)],  # top brighter, smooth bright area
+    "glow":  [("p1", "<=", 54.0, 10.0), ("bright", "<=", 0.137, 0.05),       # dark object / ground under a glowing,
+              ("top_bottom", ">=", 20.0, 8.0), ("glare_smooth", ">=", 0.65, 0.08)],  # smooth sky
 }
-TYPES_ZH = {"glint": "水面反光", "night": "夜间强光", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝", "glow": "辉光剪影"}
+TYPES_ZH = {"glint": "水面反光", "night": "夜间强光", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
+            "glow": "辉光剪影"}
 
 
 def cues(f):
     """Score of each rule in [0, 1] (0.5 = on the threshold); a rule is the minimum over its conditions."""
     c = {}
     for name, conds in RULES.items():
-        sc = 1.0
+        s = 1.0
         for k, op, thr, hw in conds:
             x = f.get(k, np.nan)
             if x is None or x != x:
-                sc = 0.0
+                s = 0.0
                 break
-            sc = min(sc, _ramp(x, thr - hw, thr + hw) if op == ">=" else _ramp(-x, -thr - hw, -thr + hw))
-        c[name] = sc
+            s = min(s, _ramp(x, thr - hw, thr + hw) if op == ">=" else _ramp(-x, -thr - hw, -thr + hw))
+        c[name] = s
     return c
 
 
-def analyze(img_bgr, dets=None):
-    """dets: rocketrt.detector detections on the same image (optional; without them the whole picture counts as
-    background, so a bright white rocket or plume may look like clipped sky -> more false alarms, never fewer hits)."""
-    f = features(img_bgr)
-    f.update(subject_features(img_bgr, dets or []))
+def analyze(img_bgr, targets=None, attached="auto"):
+    """Full result (score, strongest rule, all rule scores, features). targets: Target list (see targets_from_boxes),
+    rocketrt.detector detections, or None (whole picture = background: a white object or exhaust may then look like
+    clipped sky -> more false alarms, never fewer hits)."""
+    f = measure(img_bgr, targets, attached)
     c = cues(f)
     k = max(c, key=c.get)
     return Backlight(score=float(c[k]), cue=k, cues=c, feats=f)
+
+
+def backlight_score(img_bgr, boxes=None, box_format="xyxy"):
+    """0..1, >= 0.5 = backlit. boxes: the object's detection box(es) or None."""
+    return analyze(img_bgr, targets_from_boxes(boxes, img_bgr.shape, box_format)).score
+
+
+def is_backlit(img_bgr, boxes=None, box_format="xyxy", thr=0.5):
+    """True if the object is judged backlit. boxes: (x0, y0, x1, y1) pixels, a list of boxes, or None;
+    box_format "xyxy" | "xywh" | "xywhn" (YOLO normalised). thr: lower -> fewer backlit shots missed."""
+    return backlight_score(img_bgr, boxes, box_format) >= thr
+
+
+def rank_shots(shots, box_format="xyxy"):
+    """Director helper: shots = [(img_bgr, boxes), ...] from the candidate cameras at one moment.
+    Returns (scores, order): the backlight score of every shot, and the shot indices from best lit to most backlit
+    (pick order[0]; any shot with score < 0.5 is judged not backlit)."""
+    scores = [backlight_score(im, b, box_format) for im, b in shots]
+    return scores, sorted(range(len(scores)), key=lambda i: scores[i])
+
+
+if __name__ == "__main__":       # python -m rocketrt.backlight picture.jpg [x0 y0 x1 y1]
+    import sys
+    import time
+    im = cv2.imread(sys.argv[1])
+    box = [float(v) for v in sys.argv[2:6]] if len(sys.argv) >= 6 else None
+    t0 = time.perf_counter()
+    r = analyze(im, targets_from_boxes(box, im.shape))
+    ms = (time.perf_counter() - t0) * 1e3
+    print(f"backlit={r.backlit}  score={r.score:.3f}  type={r.cue if r.backlit else '-'}  ({ms:.1f} ms, first call)")

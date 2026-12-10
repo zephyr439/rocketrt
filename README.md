@@ -232,35 +232,74 @@ python tools/predict_images.py --weights weights/rocket_seg_v3r2.pt 图片.png  
 - `--no-roi`：关闭 ROI 聚焦。
 - `--fallback none` / `--relation none` / `--lockon none`：关掉对应模块，用于对比实验。
 
-### 逆光分流（先判逆光，再分路识别）
+### 逆光判别（主体是否逆光，CPU 几毫秒）
 
-每张图先判断是否逆光，再交给对应的一路：
+用途：多台相机同时拍同一个目标时，导播优先选主体不逆光的画面。输入原图和主体的检测框（客户 YOLO 的输出），返回 bool。
 
-```bash
-python tools/classify_backlight.py 图片文件夹 --out 输出目录                 # 只分类：CSV + 逆光/正常两个文件夹 + 缩略图拼图
-python tools/route_images.py 图片文件夹或视频 --out 输出目录                  # 分类后识别：逆光路 / 正常路各自识别火箭
-python tools/route_images.py 图片文件夹 --out 输出目录 --backlit drop         # 把逆光图剔除，只识别正常图
+```python
+from rocketrt.backlight import is_backlit, backlight_score, rank_shots
+is_backlit(img, box)                         # True / False；box = (x0, y0, x1, y1) 像素，可传多个框，也可传 None
+is_backlit(img, yolo_box, box_format="xywhn")   # YOLO 归一化格式（中心点 + 宽高）
+backlight_score(img, box)                    # 0~1 的逆光分数，>= 0.5 判为逆光
+scores, order = rank_shots([(img1, box1), (img2, box2), ...])   # 多机位：order[0] 是主体光照最好的那一路
 ```
 
-在 Python 里接自己的模型：两路都可以是任意函数 `f(图像) -> 结果`，传 `None` 表示剔除。
+```bash
+python -m rocketrt.backlight 图片.jpg x0 y0 x1 y1        # 单张快速查看
+```
+
+- **只依赖 numpy 和 OpenCV，不需要显卡，也不需要本项目的模型。**
+- **与物体类型无关。** 判断前把主体框、以及主体自己发的光（比如火箭尾焰）抠掉，所以白色机身或亮尾焰不会被当成逆光。
+  - 只有贴着框、细长条形的过曝区才当作尾焰扣掉。
+  - 团状的亮区（太阳正好在主体后面，最典型的逆光）一律保留。
+  - 所以换成飞机等别的物体也适用。
+- **六类规则，任一命中即为逆光：** 太阳/强光源、大面积过曝、雾化发白、夜间强光、水面反光、辉光剪影。
+  - 阈值以召回优先，宁可多标、不漏判。
+  - `thr` 调低会漏得更少。
+- **速度：** 1080p 图、单个 CPU 线程，中位数约 3.0 ms，95% 在 3.9 ms 以内。
+  - 测试机是 RTX 4080 笔记本上的 CPU（WSL）。
+  - 内部在 480 像素宽的缩略图上计算。
+
+**主体位置的四种来源，可以一键切换**（`rocketrt/targets.py`，命令行用 `--targets`）：
+
+| 来源 | 说明 | 已标注帧上的召回 / 正常图误报 |
+|---|---|---|
+| `labels:目录` 或直接传框 | 客户 YOLO 已算好的框（YOLO txt：`cls cx cy w h [conf]`） | 99.6% / 18.4% |
+| `yolo:权重文件` | 任意 ultralytics YOLO 模型（检测、分割或旋转框），比如客户自己的模型 | 同上，取决于模型 |
+| `ours` | 本项目的火箭模型（GPU）：给出精确轮廓和尾焰，误报最少 | 99.6% / 11.2% |
+| `none` | 没有主体信息，只看整张图 | 99.9% / 33.8% |
+
+- 测试数据：客户那批图加 test_web2、test_web，共 4713 帧，其中逆光 3232、正常 1481，按肉眼粗标。
+- "客户框"用本项目检测器的最佳机身框模拟。框放大或缩小 20%，误报变化不到 1 个百分点。
+- 阈值是在同一批数据上定的，数字偏乐观。按"留一个视频来源测"估计，召回仍在 99% 以上，误报会更高。
+- 主要误报：升空时的大团白色尾焰烟柱、蓝天里被照亮的白云、阴天发白的天空。
+
+```bash
+python tools/classify_backlight.py 图片文件夹 --out 输出目录 --targets labels:客户框目录   # CSV + 逆光/正常两个文件夹 + 拼图
+python tools/classify_backlight.py 图片文件夹 --out 输出目录 --targets yolo:客户模型.pt --classes 0
+python tools/classify_backlight.py 图片文件夹 --out 输出目录 --targets ours               # 用本项目的火箭模型
+```
+
+### 逆光分流（先判逆光，再分路识别）
+
+判完逆光后交给对应的一路识别，两路可以是任意函数，`None` 表示剔除：
 
 ```python
 from rocketrt.router import BacklightRouter
-router = BacklightRouter(backlit="rocket", normal=客户自己的识别函数)   # "rocket" = 本项目的识别器
-r = router(img)        # r.route 'backlit'/'normal'，r.score 逆光分数，r.kind 逆光类型，r.output 该路的识别结果
+router = BacklightRouter(backlit="rocket", normal=客户自己的识别函数, targets="ours")   # "rocket" = 本项目的识别器
+r = router(img)              # 用 targets 指定的来源找主体
+r = router(img, boxes=框)    # 或者直接传客户的框
+# r.route 'backlit'/'normal'，r.score 逆光分数，r.kind 逆光类型，r.output 该路的识别结果
 ```
 
-- 逆光判别（`rocketrt/backlight.py`）：
-  - 先用火箭检测把箭体和尾焰抠掉，所以白色火箭和亮尾焰本身不算逆光。
-  - 再按六类规则判断，任一命中即为逆光：太阳/强光源、大面积过曝、雾化发白、夜间强光、水面反光、辉光剪影。
-  - 阈值以召回优先，`--thr` 调低会更少漏判。
-- 客户那批图（2087 张，按肉眼粗标）：逆光召回 99.5%（651/654），正常图误判为逆光 9.6%。
-  - 误报主要是升空时的大团白色尾焰烟柱，和蓝天里被太阳照亮的白云。
-  - 阈值是在同一批数据上定的，数字偏乐观。按"留一个视频来源测"估计，召回约 99.9%，误报升到 20% 多。
-- 两路的默认区别：逆光路的检测门槛更低（0.15，正常路 0.25）。
-  - 逆光剪影的火箭置信度普遍偏低。
-  - 在 test_web2 上，逆光路检出率 59.4% → 62.7%，误检 2.4% → 3.4%。
-- 速度：分流加识别约 50 ms 一张（1080p）。
+```bash
+python tools/route_images.py 图片文件夹或视频 --out 输出目录                  # 逆光路 / 正常路各自识别火箭
+python tools/route_images.py 图片文件夹 --out 输出目录 --backlit drop         # 把逆光图剔除，只识别正常图
+```
+
+- 两路的默认区别：逆光路的检测门槛更低（0.15，正常路 0.25），因为逆光剪影的火箭置信度普遍偏低。
+- 在 test_web2 上，逆光路检出率 59.4% → 62.7%，误检 2.4% → 3.4%。
+- 用本项目模型时，分流加识别约 50 ms 一张（GPU）。
 
 ### 训练与评测工具（`tools/`）
 

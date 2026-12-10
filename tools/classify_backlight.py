@@ -1,12 +1,18 @@
 """Sort a batch of images (or video frames) into backlit / normal (rocketrt.backlight).
 
-usage: classify_backlight.py INPUT [INPUT ...] --out DIR [--thr 0.5] [--every 1.0] [--no-detector] [--no-copy]
+usage: classify_backlight.py INPUT [INPUT ...] --out DIR [--targets ours|none|yolo:W|labels:DIR] [--thr 0.5]
+                             [--every 1.0] [--no-copy]
   INPUT   image files, folders of images (searched recursively), or videos (one frame every --every seconds)
   --thr   backlight score threshold (0.5 = the rule thresholds; lower -> fewer missed backlit images, more normal
           images flagged)
-  --no-detector  skip the rocket detector (faster, CPU only; bright white rockets / plumes then count as background)
+  --targets  where the object is (masked out before judging; a white object / its exhaust is not backlight):
+             ours        our rocket model (GPU), fewest false alarms
+             yolo:W      any ultralytics YOLO model W, e.g. the client's own (--classes to pick object classes)
+             labels:DIR  boxes already computed: YOLO txt per picture (same stem), "cls cx cy w h [conf]" normalised
+             none        no object information (CPU only; more false alarms, never fewer hits)
 Writes to DIR:
-  backlight.csv          one row per image: file, backlit (1/0), score, type, the five rule scores, key features
+  backlight.csv          one row per image: file, backlit (1/0), score, type, objects used, judge time, rule scores,
+                         key features
   backlit/  normal/      copies of the images (video frames saved as JPEG), unless --no-copy
   sheet_backlit_NN.jpg   contact sheets (thumbnail + score + type) for a quick visual check
   sheet_normal_NN.jpg
@@ -24,11 +30,11 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from rocketrt.backlight import RULES, TYPES_ZH, analyze  # noqa: E402
+from rocketrt.targets import make_targets  # noqa: E402
 
 IMG_EXT = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
 VID_EXT = {".mp4", ".mov", ".avi", ".mkv", ".webm", ".m4v", ".ts", ".flv"}
-FEATS = ["mean", "p1", "p5", "contrast", "colour", "bright", "bg_sat", "bg_blob", "glint", "has_body"]
-DET_SHAPE = (1080, 1920)
+FEATS = ["mean", "p1", "p5", "contrast", "colour", "bright", "bg_sat", "bg_blob", "glint", "has_obj", "has_attached"]
 
 
 def iter_inputs(paths, every):
@@ -59,19 +65,6 @@ def iter_inputs(paths, every):
                             yield f"{f.stem}_t{i / fps:08.2f}s.jpg", im, None
                     i += 1
                 cap.release()
-
-
-class Detector:
-    def __init__(self):
-        from rocketrt.detector import RocketDetector
-        from rocketrt.paths import seg_weights
-        self.det = RocketDetector(str(seg_weights()), frame_shape=DET_SHAPE)
-
-    def __call__(self, im):
-        from rocketrt.geometry import LazyGray
-        if im.shape[:2] != DET_SHAPE:            # the engine has a fixed input size; features use the same resize
-            im = cv2.resize(im, DET_SHAPE[::-1], interpolation=cv2.INTER_AREA)
-        return im, [d for d in self.det(im, LazyGray(im)) if d.score >= 0.3]
 
 
 def tile(im, name, b, backlit, w=320):
@@ -106,7 +99,10 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--thr", type=float, default=0.5)
     ap.add_argument("--every", type=float, default=1.0, help="seconds between sampled video frames")
-    ap.add_argument("--no-detector", action="store_true")
+    ap.add_argument("--targets", default="ours",
+                    help="where the object is: ours (our rocket model, GPU) | none | yolo:WEIGHTS (any ultralytics "
+                         "model, e.g. the client's) | labels:DIR (YOLO txt per picture: cls cx cy w h [conf])")
+    ap.add_argument("--classes", default="", help="object class ids to use with yolo: / labels: (comma list)")
     ap.add_argument("--no-copy", action="store_true")
     ap.add_argument("--max-sheet", type=int, default=480, help="tiles per class on the contact sheets (evenly sampled)")
     a = ap.parse_args()
@@ -115,18 +111,23 @@ def main():
     if not a.no_copy:
         for d in ("backlit", "normal"):
             (out / d).mkdir(exist_ok=True)
-    det = None if a.no_detector else Detector()
+    classes = [int(c) for c in a.classes.split(",")] if a.classes else None
+    targets = make_targets(a.targets, classes)
+    t_judge = []
     rows, tiles = [], {"backlit": [], "normal": []}
     t0 = time.time()
     with open(out / "backlight.csv", "w", newline="", encoding="utf-8-sig") as fo:     # BOM: opens in Excel
         wr = csv.writer(fo)
-        wr.writerow(["file", "backlit", "score", "type", "type_zh"] + [f"rule_{k}" for k in RULES] + FEATS)
+        wr.writerow(["file", "backlit", "score", "type", "type_zh", "n_objects", "judge_ms"] + [f"rule_{k}" for k in RULES] + FEATS)
         for n, (name, im, src) in enumerate(iter_inputs(a.inputs, a.every)):
-            imd, dets = det(im) if det is not None else (im, [])
-            b = analyze(imd, dets)
+            tg = targets(im, name)
+            t1 = time.perf_counter()
+            b = analyze(im, tg)                                   # the backlight judgement itself (CPU)
+            t_judge.append((time.perf_counter() - t1) * 1e3)
             lit = b.score >= a.thr
             cls = "backlit" if lit else "normal"
-            wr.writerow([name, int(lit), f"{b.score:.3f}", b.cue if lit else "", TYPES_ZH[b.cue] if lit else ""]
+            wr.writerow([name, int(lit), f"{b.score:.3f}", b.cue if lit else "", TYPES_ZH[b.cue] if lit else "",
+                         sum(t.kind != "attached" for t in tg), f"{t_judge[-1]:.2f}"]
                         + [f"{b.cues[k]:.3f}" for k in RULES] + [f"{b.feats.get(k, float('nan')):.4g}" for k in FEATS])
             rows.append((name, cls))
             if not a.no_copy:
@@ -145,7 +146,7 @@ def main():
             sheets += write_sheets([ts[i] for i in sorted(set(sel))], out, cls)
     nb = sum(c == "backlit" for _, c in rows)
     print(f"{len(rows)} images: backlit {nb}, normal {len(rows) - nb}  ({(time.time() - t0) / max(1, len(rows)) * 1e3:.0f} ms "
-          f"per image)\n  {out / 'backlight.csv'}\n  sheets: {', '.join(p.name for p in sheets)}")
+          f"per image in total, backlight judgement alone median {np.median(t_judge):.1f} ms)\n  {out / 'backlight.csv'}\n  sheets: {', '.join(p.name for p in sheets)}")
 
 
 if __name__ == "__main__":
