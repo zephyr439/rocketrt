@@ -108,6 +108,23 @@ best = order[0]                                     # 逆光分数最低的那�
 
 YOLO 这一帧没检出目标时，传 `None`。这时会看整张图来判断：误报会多一些，但不会因此漏判。
 
+视频逐帧判断：
+
+```python
+from rocketrt.backlight import backlight_score
+
+cap = cv2.VideoCapture("机位1.mp4")                 # 也可以是摄像头编号或 rtsp:// 地址
+ema = None
+while True:
+    ok, frame = cap.read()
+    if not ok:
+        break
+    boxes = yolo_model(frame)[0].boxes.xyxy.cpu().numpy()   # 客户 YOLO 这一帧的框
+    s = backlight_score(frame, boxes)
+    ema = s if ema is None else 0.8 * ema + 0.2 * s        # 可选：平滑几帧，避免在 0.5 附近来回跳
+    backlit = ema >= 0.5
+```
+
 ### 2.3 接口
 
 | 函数 | 返回 | 说明 |
@@ -210,6 +227,10 @@ python -m rocketrt.backlight 图片.jpg 812 140 905 620     # 打印 backlit / s
 # 一批图分成"逆光 / 正常"：输出每张图一行的 CSV（是否逆光、分数、类型、耗时），两个文件夹，缩略图拼图
 python tools/classify_backlight.py 图片文件夹 --out 输出目录 --targets labels:客户框目录
 python tools/classify_backlight.py 图片文件夹或视频 --out 输出目录 --targets yolo:客户模型.pt --classes 0
+
+# 视频逐帧：--every 0 每帧都判（默认每秒抽 1 帧）；--no-copy 不另存每一帧的图片
+# backlight.csv 每帧一行：时间点、是否逆光、分数、类型、判别耗时
+python tools/classify_backlight.py 视频.mp4 --out 输出目录 --every 0 --no-copy
 
 # 九宫格演示视频：最多 9 路同时播放，逐帧显示判定、分数、类型和耗时
 python tools/make_backlight_wall.py --videos 机位1.mp4 机位2.mp4 机位3.mp4 --targets yolo:客户模型.pt --out 演示.mp4
