@@ -146,6 +146,16 @@ class RocketTracker:
         self._anchor = None                  # where the rocket / its flame was last really seen
         self.cand, self.cand_n = None, 0   # tentative new target awaiting confirmation
 
+    def adopt(self, d: Det):
+        """Switch to a new, clearly stronger target (pipeline challenger rule): drop the current track and its path."""
+        self.reset()
+        self.lost = None
+        self.cand, self.cand_n = None, 0
+        self.flame_cands = []
+        self.prior.reset()
+        self._init(d)
+        self.prior.add(self.frame, self.x[:2], self.length, 1.0)
+
     def _lose(self):
         """End the track but remember where it was going (anti-teleport)."""
         self.lost = dict(c=self.x[:2].copy(), v=self.x[2:].copy(), L=max(self.length, 10.0), t=0, cam=0.0,

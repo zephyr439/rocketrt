@@ -84,6 +84,7 @@ class ParticleTracker:
         self._last_det = None
         self._anchor = None
         self._body_frame = -10 ** 9   # frame of the last body association (exit-from-frame rule)
+        self._len_hist = deque(maxlen=7)     # recent measured body lengths (outlier gate, as in the rule tracker)
         self._est = None         # cached (c, v, L, u)
         self._rel_q = None       # (centre, extent) of the exhaust to ask the relation model about
         self.trail = deque(maxlen=20)
@@ -455,6 +456,21 @@ class ParticleTracker:
                 ud = (a.nose - a.tail) / (a.length + 1e-6)
                 if float(np.dot(ud, u)) < 0 and abs(ud[1]) < 0.5:   # near-horizontal: keep the filter's direction
                     a = Axis(nose=a.tail, tail=a.nose, width=a.width, obb=a.obb, source=a.source)
+                # one-frame length outliers (tail merged with the flame, nose lost in glare): a length far from
+                # the recent median is believed only if the last frames agree on it (a real zoom); otherwise the
+                # box keeps the recent length, anchored at the nose -- no 100 <-> 150 px flicker
+                self._len_hist.append(float(a.length))
+                if len(self._len_hist) >= 5:
+                    med = float(np.median(self._len_hist))
+                    last = list(self._len_hist)[-3:]
+                    steps = np.diff(list(self._len_hist)[-4:])
+                    trend = len(steps) == 3 and (np.all(steps > 0) or np.all(steps < 0))   # a real zoom: monotonic
+                    if abs(a.length - med) > 0.25 * med and not trend and \
+                            not all(abs(x - a.length) <= 0.15 * a.length for x in last):
+                        ua = (a.nose - a.tail) / (a.length + 1e-6)
+                        tail = a.nose - ua * med
+                        a = Axis(nose=a.nose, tail=tail, width=a.width,
+                                 obb=_obb((a.nose + tail) / 2, ua, med / 2, a.width / 2), source=a.source)
                 ax = Axis(nose=a.nose, tail=a.tail, width=a.width, obb=a.obb, source=a.source)
         if status == "PLUME" and det is not None:
             # body not visible: the box covers the exhaust's leading part (where the nozzle is) and leaves room
@@ -508,6 +524,16 @@ class ParticleTracker:
         n = len(w)
         pos = (self.rng.random() + np.arange(n)) / n
         return np.minimum(np.searchsorted(np.cumsum(w), pos), n - 1)
+
+    def adopt(self, d):
+        """Switch to a new, clearly stronger target (pipeline challenger rule)."""
+        self.reset()
+        self.cand, self.cand_n = None, 0
+        self.flame_cands = []
+        ud = (d.axis.nose - d.axis.tail) / (d.axis.length + 1e-6)
+        self._init_from(d.axis.center, d.axis.length, float(np.arctan2(ud[1], ud[0])))
+        self.width, self.score, self.mode = d.axis.width, d.score, "body"
+        self._body_frame = self.frame
 
     def _lose(self, c, v, L, u, exited=False):
         self.lost = dict(c=c.copy(), v=v.copy(), L=max(L, 10.0), t=0, cam=0.0, u=u.copy(), tracking=self.tracking_shot(),

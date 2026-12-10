@@ -20,6 +20,9 @@ def _round32(v):
 class RocketDetector:
     def __init__(self, weights, imgsz=960, roi_imgsz=640, conf=0.25, roi_conf=0.15, device=0, half=True,
                  backend="fast", frame_shape=None):
+        from .paths import cuda_available
+        if not cuda_available():                 # no NVIDIA GPU: CPU, fp32 (slow; fine for offline processing)
+            device, half = "cpu", False
         self.conf, self.roi_conf, self.backend = conf, roi_conf, backend
         self.plume_split = True
         self.imgsz, self.roi_imgsz = imgsz, roi_imgsz
@@ -52,8 +55,9 @@ class RocketDetector:
                 g = imgsz / max(h, ww)
                 full_hw = (_round32(h * g), _round32(ww * g))
                 roi_w, roi_hw = w, (roi_imgsz, roi_imgsz)
-            self.full = FastSeg(str(w), full_hw, device=f"cuda:{device}", half=half)
-            self.roi = self.full if roi_w == w and roi_hw == full_hw else FastSeg(str(roi_w), roi_hw, device=f"cuda:{device}", half=half)
+            dev = device if isinstance(device, str) else f"cuda:{device}"
+            self.full = FastSeg(str(w), full_hw, device=dev, half=half)
+            self.roi = self.full if roi_w == w and roi_hw == full_hw else FastSeg(str(roi_w), roi_hw, device=dev, half=half)
             self.desc = f"fast/{w.suffix[1:]} full {full_hw[0]}x{full_hw[1]}, roi {roi_hw[0]}x{roi_hw[1]}"
         else:
             from ultralytics import YOLO

@@ -1,16 +1,103 @@
 # 逆光场景下的火箭实时识别（rocketrt）
 
 输入一路视频流（文件、摄像头或 RTSP），逐帧实时输出：
-- 火箭**箭体**的分割轮廓（不含尾焰）
-- **旋转框**和**主轴**（箭头 → 箭尾）、倾角
-- 跟踪状态：LOCKED 表示锁定，COAST 表示被太阳或光斑遮挡时按预测继续输出
+- 火箭**箭体**的位置：分割轮廓（不含尾焰）、**旋转框**、**主轴**（箭头 → 箭尾）和倾角
+- 箭体看不清时，由**尾焰推算**出的箭体位置（黄色框）
+- 跟踪状态：LOCKED 表示锁定；COAST 表示被太阳、光斑或云层遮挡时按轨迹预测继续输出
 - 当前画面的**逆光类型**
 
-结果直接叠加渲染到输出视频上，右上角另有一个对目标做局部对比度增强后的放大窗口（LOCK-ON）。
+结果直接叠加渲染到输出视频上。右上角另有一个锁定目标的放大小窗，并做了局部对比度增强。
 
-**演示视频：`outputs/final/showcase.mp4`**（2.5 分钟，依次展示 8 个场景，其中 3 段附零样本基线并排对比）。各片段单独的渲染结果见 `outputs/final/<片段>.mp4`，题目示例图的结果见 `outputs/final/stills/`。
+- **汇总视频（4 分钟）**：[Release v3.2 → summary.mp4](https://github.com/zephyr439/rocketrt/releases/tag/v3.2)。依次是原始训练集、后来收集的训练视频、从未参与训练的测试视频。
+- **阶段报告**：[REPORT_2026-12-10.md](REPORT_2026-12-10.md)，包括做得好的、做不到的，以及改进方向。
+
+## 快速上手
+
+需要 Python 3.10–3.12。最好有一块 NVIDIA 显卡；只用 CPU 也能跑，但很慢，只适合离线处理。
+
+```bash
+git clone https://github.com/zephyr439/rocketrt.git && cd rocketrt
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126   # 按显卡驱动选 CUDA 版本
+pip install -r requirements.txt
+
+python -m rocketrt.app                  # 网页 demo：浏览器打开 http://localhost:7860 ，点"浏览本机文件"选一个视频
+python -m rocketrt.run --source 视频.mp4 --out 结果.mp4          # 或者：命令行处理一个视频，输出标注后的视频
+```
+
+可选的两步：
+
+```bash
+python tools/get_samples.py             # 下载 demo 里的示例视频（约 430 MB，来自 Release v3.2），demo 侧栏会列出来
+pip install onnx onnxslim tensorrt-cu12==10.7.0
+python tools/build_engines.py           # 为本机显卡生成 TensorRT 引擎，约 5–10 分钟，速度提高约 3 倍，之后自动使用
+```
+
+- **运行时用到的权重**都在 `weights/` 里，共约 58 MB：
+  - `rocket_seg_v3.pt`：主检测器，分箭体和尾焰两类
+  - `rocket_obb.pt`：旋转框备用检测器
+  - `rocket_rel.pt`：尾焰 → 箭体的关系模型
+  - `sot_vittrack_2023sep.onnx`：锁定跟踪
+- **启动脚本**：Windows 上可以双击 `run_demo.bat`，它使用 PATH 里的 python，也可以先 `set PYTHON=...`；Linux 或 WSL 上用 `./demo.sh`。
+- **示例视频的来源和许可证**：见 `data/test_web/MANIFEST.md` 和 `data/test_web2/MANIFEST.md`。
 
 ## 结果一览
+
+### 0000. v3.1 之后的改进（2026-12-10，demo 已更新；提交快照仍是 v3.1）
+
+**1. 大火箭出现时及时切换**（用户反馈：Delta IV Heavy 开头框住了天上的小黑点，大火箭升起来却没识别）
+- 小黑点其实是鸟。小目标扫描给鸟打了 0.56–0.62 分，起了跟踪；大火箭出现时离鸟太远，不在关联范围内，被忽略约 1 秒。
+- 新规则（`Pipeline._challenger_*`）：
+  - 跟踪小目标（小于 80 px）时，每 6 帧额外检测一次整幅画面。这次检测的结果只用来判断要不要切换，不喂给跟踪器。
+  - 如果别处有一个明显更强的箭体：分数 ≥ 0.7 且比当前目标高 0.2；长度 ≥ 当前的 2.5 倍且 ≥ 100 px；不是固定干扰物；连续 3 帧都在。满足这些，就把两个跟踪器都切过去。
+- NROL-91：
+  - 切换时间从第 180 帧提前到第 164 帧，火箭约在第 158 帧露头。
+  - 箭体命中从 92.6% 升到 94.1%，框在别处从 4.4% 降到 2.9%。
+  - 三套测试里只触发了这一次。
+- 火箭出现之前的约 2 秒仍会框住鸟。根治需要把鸟作为负样本加入训练。
+
+**2. 粒子滤波锁定时加了长度一致性过滤**
+- 分割掩膜有时只框箭体，有时把一截尾焰也并进来，长度在 100 和 150 px 之间来回跳，框会跟着闪。
+- 现在长度偏离最近中位数超过 25% 时，就保持原长度，并以箭头为锚点。
+- 例外：最近 4 次测量持续变长或持续变短时，视为真实的推拉镜头，直接接受。
+- 效果：Atlas 上长度跳变从 103 次降到 43 次。
+
+**3. 放大小窗：锁定目标的稳像**（用户反馈：千帆 01 的小窗里火箭顶着上边缘跳；Atlas 手持晃动没滤干净）
+- 旧版的问题：
+  - 跟随靠一个会滞后的弹簧，中间有 10% 死区，取景还被限制在原画面内。
+  - 唯一的补救是"快出框就把视野放大一点"，所以火箭爬升时越来越靠上，最后顶出小窗。
+  - 原来的相位相关稳像跟着背景云走，在跟拍镜头里反而把窗口往外推。
+- 新版 `render.InsetView`：
+  - 逐帧在火箭周围一小块做图像相关，测出火箭像素这一帧实际移动了多少，小窗跟着移动同样的量，火箭在小窗里不动。
+  - 检测框中心只用来慢慢校正漂移，小偏差修正得慢；偏离超过 10% 时加快拉回。
+  - 取景可以超出原画面，超出部分显示深灰。
+  - 小窗边长改为目标的 2 倍。
+  - 缩放：火箭变大（例如镜头推近）时快速跟上，取最近 0.3 秒的尺寸，每帧最多可以放大 15%；快撑满 90% 时立即放大视野。火箭变小时要持续 1 秒才慢慢推近，所以不会来回缩放。
+    - 旧版放大时每帧最多 2%，镜头推近时跟不上：Psyche 旗杆机位那段，火箭撑到小窗的 2.2 倍。
+    - 现在最大只到 0.88，火箭超出小窗的帧从 15% 降到 0.6%。回放工具是 `tools/replay_inset.py`。
+  - 目标框不出小窗内 88% 的范围；被推动时，滤波器状态也一起移动，所以不会来回弹。
+- 指标：
+
+  | | 旧版 | 新版 |
+  |---|---|---|
+  | 千帆 01：画面晃动 p90 | 6.0% | 0.7% |
+  | 千帆 01：贴边帧 | 76% | 0% |
+  | Atlas：画面晃动中位数 | 0.25% | 0.09% |
+  | Atlas：贴边帧 | 46% | 2% |
+  | 火箭偏离小窗中心（中位数） | 0.26–0.39 | 0.03–0.05 |
+
+  工具：`tools/inset_shake.py` 在实际像素上测小窗晃动；`tools/inset_metrics.py` 测目标在小窗里的位置。对比视频：`outputs/inset_v3/*_inset_before_after.mp4`。
+
+**全量验证**（和 v3.1 对比）
+
+| | v3.1 | 改进后 |
+|---|---|---|
+| 困难阶段 GT：箭体 | 96.3 / 0.3 | 96.4 / 0.2 |
+| 困难阶段 GT：尾焰 | 86.9 / 1.0 | 86.5 / 1.0 |
+| 困难阶段 GT：空镜头误框 | 0% | 0% |
+| test_web2 | 77.6 / 1.4 | 77.6 / 1.4 |
+| 8 个原有片段 | — | 持平（1_2 的 IoU≥0.5 从 99.3% 降到 98.0%，相当于 150 帧里少了 2 帧） |
+
+速度（NROL，GPU 空闲）：v3.1 约 24–25 ms，改进后约 30 ms。其中代码本身多约 3 ms：挑战者检测、小窗相关和超出画面取景。其余来自切到真火箭后，粒子滤波在火箭消失时多滑行了一段。
 
 ### 000. v3.1 提交版（2026-12-09 晚）：规则跟踪器 + 粒子滤波，逐帧择优
 
@@ -319,8 +406,8 @@ qf01 的角度误差里，有约 10 帧来自火箭离开画面时只露出底�
 
 ### 网页演示（推荐用于展示）
 
-- **Windows**：双击项目根目录下的 `start_demo.bat`。可以复制到桌面使用；在资源管理器里的位置是 `\\wsl.localhost\Ubuntu\home\zephyr\2026\recog\start_demo.bat`。它会在一个最小化窗口里启动服务（关掉这个窗口就会停止服务），然后自动用浏览器打开 `http://localhost:7860`。
-- **WSL / Linux**：运行 `./demo.sh`，然后在浏览器里打开 `http://localhost:7860`。
+- **Windows**：双击项目根目录下的 `run_demo.bat`。它会在一个窗口里启动服务（关掉这个窗口就会停止服务），然后自动用浏览器打开 `http://localhost:7860`。脚本用的是 PATH 里的 python，也可以先 `set PYTHON=C:\...\python.exe`。
+- **Linux / WSL / macOS**：运行 `./demo.sh`（可用 `PYTHON=...` 指定解释器），然后在浏览器里打开 `http://localhost:7860`。
 
 页面上可以做这些事：
 - 输入源：
@@ -335,11 +422,9 @@ qf01 的角度误差里，有约 10 帧来自火箭离开画面时只露出底�
 
 ### 命令行
 
-环境：conda 环境 `recog`（Python 3.12，torch 2.14.1+cu126，ultralytics，OpenCV 5，TensorRT 10.7，ffmpeg）。
+开发环境：Python 3.12，torch 2.14.1+cu126，ultralytics 8.4.230，OpenCV 5.1，TensorRT 10.7，ffmpeg。安装方法见上面的"快速上手"。
 
 ```bash
-conda activate recog
-cd /home/zephyr/2026/recog
 
 # 处理一段视频，渲染输出
 python -m rocketrt.run --source data/videos/<视频>.mp4 --out outputs/demo/out.mp4
@@ -351,15 +436,14 @@ python -m rocketrt.run --source data/videos/<视频>.mp4 --realtime --show
 python -m rocketrt.run --source 0 --realtime --show
 python -m rocketrt.run --source rtsp://<地址> --realtime --show
 
-# 默认权重是 .pt；用 TensorRT 引擎会快约 3 倍（同目录下的 *_roi.engine 会被自动加载）
-python -m rocketrt.run --source <...> --weights weights/rocket_seg_full.engine
+# 跟踪器：默认结合版（hybrid）；也可以只用规则版或粒子滤波
+python -m rocketrt.run --source <...> --tracker rules
 
-# 重新导出 TensorRT 引擎（换了 GPU 或驱动之后需要重新导出）
-python -c "from ultralytics import YOLO; YOLO('weights/rocket_seg_full.pt').export(format='engine', half=True, imgsz=[544,960])"
-python -c "from ultralytics import YOLO; YOLO('weights/rocket_seg_roi.pt').export(format='engine', half=True, imgsz=[640,640])"
+# 生成 TensorRT 引擎（约快 3 倍；换了 GPU 或驱动之后需要重新生成）。生成后会自动使用
+python tools/build_engines.py
 
 # 单张图片
-python tools/predict_images.py --weights weights/rocket_seg.pt data/extra_test/*.png
+python tools/predict_images.py --weights weights/rocket_seg_v3.pt <图片>.png
 ```
 
 常用参数：`--imgsz`（全图推理尺寸，默认 960）、`--roi-imgsz`（ROI 推理尺寸，默认 640）、`--conf` / `--roi-conf`（全图 / ROI 置信度阈值）、`--no-roi`（关闭 ROI 聚焦）、`--log x.jsonl`（逐帧结果，可用于评测）。

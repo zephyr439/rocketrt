@@ -115,6 +115,7 @@ class Pipeline:
         # long vanishes when the whole frame is shrunk to the network input)
         self._tiles = _tiles((H, W)) if self.sweep and max(W, H) >= 1000 else []
         self._sweep_k, self._sweep_focus = 0, None
+        self._chal = None                     # pending "clearly stronger target elsewhere" (see _challenger)
         self.cut = SceneCut()
         self.cam = CameraMotion()
         self.ex = None
@@ -124,6 +125,75 @@ class Pipeline:
     @property
     def tracker_names(self):
         return ["rules", "pf"] if self.tracker_kind == "hybrid" else [self.tracker_kind]
+
+    # ------------------------------------------------------------------ challenger: switch to a clearly better target
+    CHAL_SMALL = 80.0      # only while the followed target is a small dot (px)
+    CHAL_RATIO = 2.5       # challenger at least this many times longer ...
+    CHAL_MIN_L = 100.0     # ... and at least this long
+    CHAL_SCORE = 0.7       # detector score, and >= followed score + CHAL_MARGIN
+    CHAL_MARGIN = 0.2
+    CHAL_FRAMES = 3        # consecutive full-frame confirmations
+    CHAL_EVERY = 6         # full-frame look every N frames while a small target is followed (~+2.5 ms / frame)
+
+    def _challenger_dets(self, idx, frame, gray, trks, dcache, run):
+        """Full-frame detections for the challenger check, or None. While a small / weak target is followed, a
+        full-frame look every CHAL_EVERY frames (every frame while a challenger is pending); these detections are NOT
+        fed to the trackers (their behaviour is unchanged unless a switch happens)."""
+        t = self.trk if self.trk.x is not None else next((x for x in trks if x.x is not None), None)
+        if t is None:
+            self._chal = None
+            return None
+        small = t.length < self.CHAL_SMALL
+        for k in ((None, True), (None, False)):
+            if k in dcache:                   # a full-frame run happened anyway this frame
+                return dcache[k] if small or self._chal is not None else None
+        if not small:
+            self._chal = None
+            return None
+        if self._chal is None and idx % self.CHAL_EVERY:
+            return None
+        return run(None, fb=False)
+
+    def _challenger_update(self, full, trks, st, trk):
+        if full is None:
+            return False
+        if trk.x is None or trk.length >= self.CHAL_SMALL:
+            self._chal = None
+            return False
+        Lt, ct = max(trk.length, 8.0), trk.x[:2]
+        best = None
+        for d in full:
+            if d.kind == "plume":
+                continue
+            Lc = d.axis.length
+            if Lc < max(self.CHAL_RATIO * Lt, self.CHAL_MIN_L) or d.score < max(self.CHAL_SCORE, trk.score + self.CHAL_MARGIN):
+                continue
+            if np.linalg.norm(d.axis.center - ct) < 0.5 * (Lc + Lt) + 20:
+                continue                      # it is (around) what we follow
+            if any(hasattr(t, "_is_distractor") and t._is_distractor(d) for t in trks):
+                continue
+            if best is None or d.score * Lc > best.score * best.axis.length:
+                best = d
+        if best is None:
+            self._chal = None
+            return False
+        c = self._chal
+        if c is not None and np.linalg.norm(best.axis.center - c["d"].axis.center) < 0.5 * c["d"].axis.length \
+                and 0.67 < best.axis.length / max(c["d"].axis.length, 1.0) < 1.5:
+            c["n"] += 1
+            c["d"] = best
+        else:
+            self._chal = c = {"d": best, "n": 1}
+        if c["n"] < self.CHAL_FRAMES:
+            return False
+        for t in trks:                         # switch every tracker to it; old lock-on templates are void
+            t.adopt(best)
+        for lock in self.locks:
+            if lock is not None:
+                lock.reset()
+        self.trk = trks[0] if len(trks) == 1 else trks[1]
+        self._chal = None
+        return True
 
     @staticmethod
     def _timed_track(lock, frame):
@@ -212,6 +282,8 @@ class Pipeline:
         shift = self.cam.update(frame)        # camera pan -> move predictions and scene memory with it
         for t in self.trks:
             t.apply_shift(shift)
+        if hasattr(self.view, "camera"):
+            self.view.camera(shift)           # the inset camera follows camera shake exactly (target-locked)
         if self.ex is None or idx % self.exposure_every == 0:
             self.ex = analyze(frame)
         t1 = time.perf_counter()
@@ -295,6 +367,8 @@ class Pipeline:
                 # a detection touches the crop border: the rocket sticks out of the ROI, so its mask (and
                 # length) would be cut. Re-detect on the full frame instead of trusting a truncated body.
                 dets_t[i], rois[i] = run(None, fb=False), None
+        # a much bigger, stronger rocket elsewhere while we follow a small dot (bird, far clutter)?
+        chal_full = self._challenger_dets(idx, frame, gray, trks, dcache, run)
         # exhaust flames near where each tracker expects the rocket (computed once per distinct window)
         fcache = {}
         flames_t = [self._flames(t, self.locks[i], idx, cboxes[i], frame, fcache) for i, t in enumerate(trks)]
@@ -333,6 +407,7 @@ class Pipeline:
                     lock.confirm(frame, (*b.min(0), *b.max(0)), "plume")
         ci = self._choose(sts)
         st, trk, rel, lk, roi = sts[ci], trks[ci], rels[ci], lks[ci], rois[ci]
+        adopted = self._challenger_update(chal_full, trks, sts[ci], trk)
         self.trk = trk
         t3 = time.perf_counter()
         timings = {"pre": 1e3 * (t1 - t0), "detect": 1e3 * (t2 - t1), "post": 1e3 * (t3 - t2), "render": self.render_ms,
@@ -357,6 +432,8 @@ class Pipeline:
                 rec["inset_c"] = [round(float(v), 1) for v in self.view.c]
         if st.det is not None:
             rec["det_kind"] = st.det.kind
+        if adopted:
+            rec["adopt"] = True
         if n > 1:
             rec["src"] = self.tracker_names[ci]
             rec["alt"] = sts[1 - ci].status

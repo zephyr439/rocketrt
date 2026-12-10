@@ -9,6 +9,7 @@ The model is loaded once. Each "start" opens a session that reads the source at 
 the CLI, and publishes frames to an MJPEG stream plus live statistics to /api/stats.
 """
 import argparse
+import os
 import json
 import re
 import threading
@@ -30,7 +31,8 @@ OUTDIR = ROOT / "outputs" / "app"
 LOGDIR = OUTDIR / "logs"           # per-frame records of every demo session (for diagnosing what was seen)
 cv2.setNumThreads(4)
 
-SAMPLES = [   # (id, title, path relative to ROOT, group)
+SAMPLES = [   # (id, title, path relative to ROOT, group: train = original set, web = collected later and partly
+              #  used for training, test = never used for training). Download with: python tools/get_samples.py
     ("1_2", "冲向太阳：目标进入眩光与光斑（最难）", "data/clips/1_2.mp4", "train"),
     ("qf01_0", "千帆极轨01：起飞 → 倾斜爬升 → 出画/重新捕获", "data/clips/qf01_0.mp4", "train"),
     ("qf06_0", "千帆极轨06：雾化过曝天空、太阳眩光", "data/clips/qf06_0.mp4", "train"),
@@ -39,14 +41,16 @@ SAMPLES = [   # (id, title, path relative to ROOT, group)
     ("2_0", "夕阳转运，整体偏暗 + 高光，镜头掠过", "data/clips/2_0.mp4", "train"),
     ("1_0", "塔架前逆光剪影", "data/clips/1_0.mp4", "train"),
     ("1_1", "黄昏远景剪影", "data/clips/1_1.mp4", "train"),
-    ("t_atlas", "Atlas V（Mars 2020）：黄色眩光天空中爬升", "data/test_web/mars2020_atlasv_glare/clip.mp4", "test"),
-    ("t_antares", "Antares OA-8：日出后雾霾中迎着太阳", "data/test_web/antares_oa8_sun_haze/clip.mp4", "test"),
-    ("t_delta", "Delta IV Heavy：几乎全白的过曝天空", "data/test_web/nrol91_deltaivheavy_washout/clip.mp4", "test"),
-    ("t_roman", "Falcon Heavy（Roman）：日出、太阳贴着整流罩", "data/test_web/roman_falconheavy_sunrise/clip.mp4", "test"),
-    ("t_psyche", "Falcon Heavy（Psyche）：阴天过曝、穿云", "data/test_web/psyche_falconheavy_overexposed/clip.mp4", "test"),
-    ("t_artemis", "SLS（Artemis II）：太阳紧贴台上火箭剪影（弱项）", "data/test_web/artemis2_sls_sun_pad/clip.mp4", "test"),
-    ("t_atlas2", "Atlas V：无人机海面反光 + 远距跟踪", "data/test_web/mars2020_atlasv_glare/clip2.mp4", "test"),
-    ("t_landing", "Falcon Heavy 助推器回收：逆光雾霾 + 海面反光", "data/test_web/roman_falconheavy_sunrise/clip_landing.mp4", "test"),
+    ("t_psyche", "Falcon Heavy（Psyche）：阴天过曝、穿云", "data/test_web/psyche_falconheavy_overexposed/clip.mp4", "web"),
+    ("t_antares", "Antares OA-8：日出后雾霾中迎着太阳", "data/test_web/antares_oa8_sun_haze/clip.mp4", "web"),
+    ("t_roman", "Falcon Heavy（Roman）：日出、太阳贴着整流罩", "data/test_web/roman_falconheavy_sunrise/clip.mp4", "web"),
+    ("t_landing", "Falcon Heavy 助推器回收：逆光雾霾 + 海面反光", "data/test_web/roman_falconheavy_sunrise/clip_landing.mp4", "web"),
+    ("t_artemis", "SLS（Artemis II）：太阳紧贴台上火箭剪影（弱项）", "data/test_web/artemis2_sls_sun_pad/clip.mp4", "web"),
+    ("t_atlas", "Atlas V（Mars 2020）：黄色眩光天空中爬升、手持晃动", "data/test_web/mars2020_atlasv_glare/clip.mp4", "test"),
+    ("t_atlas2", "Atlas V：海面反光 + 远距跟踪", "data/test_web/mars2020_atlasv_glare/clip2.mp4", "test"),
+    ("t_delta", "Delta IV Heavy（NROL-91）：几乎全白的过曝天空", "data/test_web/nrol91_deltaivheavy_washout/clip.mp4", "test"),
+    ("t_ariane5", "Ariane 5（VA248）：库鲁日落剪影", "data/test_web2/ariane5_va248_kourou_sunset/clip.mp4", "test"),
+    ("t_angara", "Angara-A5：普列谢茨克，迎着太阳眩光起飞", "data/test_web2/angara_a5_plesetsk_sunglare/clip.mp4", "test"),
 ]
 _SAMPLE = {k: (t, p) for k, t, p, _ in SAMPLES}
 SCENE_CN = {"NORMAL": "正常曝光", "BACKLIT-HOT": "① 高曝光区 / 雾化", "LOW-KEY+HIGHLIGHTS": "② 整体偏暗 + 高光",
@@ -64,6 +68,18 @@ VIDEO_EXT = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm", ".ts", ".flv", ".w
 
 
 def _to_wsl_path(val):
+    """Normalise a user-typed path; on WSL / Linux, Windows-style paths are mapped (below). On native Windows
+    the path is used as typed (quotes / file:// removed)."""
+    if os.name == "nt":
+        val = val.strip().strip('"').strip("'")
+        if val.lower().startswith("file:///"):
+            from urllib.parse import unquote
+            val = unquote(val[8:])
+        return val
+    return _to_wsl_path_posix(val)
+
+
+def _to_wsl_path_posix(val):
     """Windows-style paths -> paths this (WSL) process can open:
     C:\\Users\\x\\a.mp4 -> /mnt/c/Users/x/a.mp4;  \\\\wsl.localhost\\Ubuntu\\home\\x -> /home/x (also \\\\wsl$\\...);
     file:///C:/... and quoted paths ("Copy as path") too."""
@@ -87,6 +103,17 @@ def _win_path(p):
 
 
 def _browse_roots():
+    if os.name == "nt":                                   # native Windows: user folders + drives
+        roots, home = [], Path.home()
+        for sub, label in (("Desktop", "桌面"), ("Downloads", "下载"), ("Videos", "视频"), ("Documents", "文档")):
+            if (home / sub).is_dir():
+                roots.append({"name": label, "path": str(home / sub)})
+        import string
+        for c in string.ascii_uppercase:
+            if Path(f"{c}:/").exists():
+                roots.append({"name": f"{c} 盘", "path": f"{c}:\\"})
+        roots.append({"name": "本项目 data 文件夹", "path": str(ROOT / "data")})
+        return roots
     roots = []
     users = [u for u in sorted(Path("/mnt/c/Users").glob("*")) if u.is_dir() and u.name not in
              ("Public", "Default", "Default User", "All Users", "defaultuser0", "WsiAccount")] if Path("/mnt/c/Users").exists() else []
@@ -236,17 +263,16 @@ class Session(threading.Thread):
 
 class Engine:
     def __init__(self, weights, tracker="hybrid"):
+        from .paths import lockon_weights, obb_weights, relation_weights
         self.det = RocketDetector(weights, frame_shape=(1080, 1920))
-        fb = ROOT / "weights" / "rocket_obb_full.engine"      # rotated-box model, used when seg finds nothing
-        self.fallback = RocketDetector(str(fb), frame_shape=(1080, 1920)) if fb.exists() else None
-        lo = ROOT / "weights" / "sot_vittrack_2023sep.onnx"
-        rl = ROOT / "weights" / "rocket_rel.engine"
-        rl = rl if rl.exists() else ROOT / "weights" / "rocket_rel.pt"
+        fb = obb_weights()                                     # rotated-box model, used when seg finds nothing
+        self.fallback = RocketDetector(str(fb), frame_shape=(1080, 1920)) if fb else None
+        lo, rl = lockon_weights(), relation_weights()
         rel = None
-        if rl.exists():
+        if rl:
             from .relation import RelationModel
             rel = RelationModel(rl)
-        self.pipe = Pipeline(self.det, fallback=self.fallback, relation=rel, lockon=str(lo) if lo.exists() else None,
+        self.pipe = Pipeline(self.det, fallback=self.fallback, relation=rel, lockon=str(lo) if lo else None,
                              tracker=tracker)
         self.pipe.reset((1920, 1080), 30.0)          # warm up once at start-up
         self.session = None
@@ -254,7 +280,7 @@ class Engine:
         self.gen = 0                                  # increments on every new session
         try:
             import torch
-            self.gpu = torch.cuda.get_device_name(0)
+            self.gpu = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "无（CPU 运行，较慢）"
         except Exception:
             self.gpu = "?"
 
@@ -502,10 +528,13 @@ button.big{padding:10px 12px;font-size:14px;font-weight:600}
    <div class="drop" id="drop">⬇ 也可以把视频文件直接拖到这里</div>
    <input type="file" id="file" accept="video/*,.mkv,.flv,.ts,.mts,.m2ts,.wmv" hidden>
    <div class="bar" id="upBar"><div></div></div><div class="uptxt" id="upTxt"></div>
-   <h3 style="margin-top:12px">内置示例（训练用过的场景）</h3>
+   <h3 style="margin-top:12px" id="trainH" hidden>示例 ①：原始训练集（训练用过）</h3>
    <div class="list" id="samples"></div>
-   <h3 style="margin-top:12px" id="testH" hidden>公开测试视频（NASA 等，模型从未见过）</h3>
+   <h3 style="margin-top:12px" id="webH" hidden>示例 ②：后来收集的公开视频（部分镜头参与了训练）</h3>
+   <div class="list" id="webs"></div>
+   <h3 style="margin-top:12px" id="testH" hidden>示例 ③：从未参与训练的公开视频</h3>
    <div class="list" id="tests"></div>
+   <div class="uptxt" id="noSamples" hidden>示例视频未下载：运行 <code>python tools/get_samples.py</code>，或直接选择自己的视频。</div>
    <h3 style="margin-top:12px" id="upH" hidden>已上传</h3>
    <div class="list" id="uploads"></div>
    <h3 style="margin-top:12px">摄像头 / 网络流 / 本地路径</h3>
@@ -579,9 +608,13 @@ function addItem(list, src, title, sub) {
 }
 async function loadSources() {
   const s = await api('/api/sources');
-  $('samples').innerHTML = ''; $('uploads').innerHTML = ''; $('tests').innerHTML = '';
-  s.samples.forEach(x => addItem(x.group === 'test' ? $('tests') : $('samples'), 'sample:' + x.id, x.title, ''));
+  $('samples').innerHTML = ''; $('uploads').innerHTML = ''; $('tests').innerHTML = ''; $('webs').innerHTML = '';
+  const L = {train: $('samples'), web: $('webs'), test: $('tests')};
+  s.samples.forEach(x => addItem(L[x.group] || $('samples'), 'sample:' + x.id, x.title, ''));
+  $('trainH').hidden = !s.samples.some(x => x.group === 'train');
+  $('webH').hidden = !s.samples.some(x => x.group === 'web');
   $('testH').hidden = !s.samples.some(x => x.group === 'test');
+  $('noSamples').hidden = s.samples.length > 0;
   s.uploads.forEach(x => addItem($('uploads'), 'upload:' + x.id, x.title, x.mb + ' MB'));
   $('upH').hidden = s.uploads.length === 0;
   document.querySelectorAll('.item').forEach(e => e.classList.toggle('active', e.dataset.src === current));
@@ -698,8 +731,9 @@ loadSources(); poll();
 
 def main():
     ap = argparse.ArgumentParser()
-    eng = ROOT / "weights" / "rocket_seg_v3_full.engine"   # v3: body + exhaust classes
-    ap.add_argument("--weights", default=str(eng if eng.exists() else ROOT / "weights" / "rocket_seg.pt"))
+    from .paths import seg_weights
+    ap.add_argument("--weights", default=str(seg_weights() or ""),
+                    help="default: weights/rocket_seg_v3_full.engine if built (tools/build_engines.py), else rocket_seg_v3.pt")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--tracker", default="hybrid", choices=["rules", "pf", "hybrid"])

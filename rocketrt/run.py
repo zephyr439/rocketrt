@@ -26,9 +26,10 @@ cv2.setNumThreads(4)  # fewer threads = less jitter; the work per frame is small
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--source", required=True)
-    _eng = ROOT / "weights" / "rocket_seg_v3_full.engine"   # v3: body + exhaust classes
-    ap.add_argument("--weights", default=str(_eng if _eng.exists() else ROOT / "weights" / "rocket_seg.pt"),
-                    help="default: TensorRT engine if built, else the .pt")
+    from .paths import lockon_weights, obb_weights, relation_weights, seg_weights
+    _seg = seg_weights()                                     # v3: body + exhaust classes
+    ap.add_argument("--weights", default=str(_seg) if _seg else "",
+                    help="default: weights/rocket_seg_v3_full.engine if built (tools/build_engines.py), else rocket_seg_v3.pt")
     ap.add_argument("--out", default="")
     ap.add_argument("--log", default="")
     ap.add_argument("--show", action="store_true")
@@ -46,15 +47,14 @@ def main():
     ap.add_argument("--encoder", default="auto", choices=["auto", "nvenc", "x264"])
     ap.add_argument("--no-plume-split", action="store_true", help="do not cut bright exhaust off body masks")
     ap.add_argument("--no-prior", action="store_true", help="disable the trajectory prior (ablation)")
-    _fb = ROOT / "weights" / "rocket_obb_full.engine"
-    ap.add_argument("--fallback", default=str(_fb) if _fb.exists() else "",
+    _fb = obb_weights()
+    ap.add_argument("--fallback", default=str(_fb) if _fb else "",
                     help="second (rotated-box) detector used when the main one finds nothing; 'none' to disable")
-    _rl = ROOT / "weights" / "rocket_rel.engine"
-    _rl = _rl if _rl.exists() else ROOT / "weights" / "rocket_rel.pt"
-    ap.add_argument("--relation", default=str(_rl) if _rl.exists() else "",
+    _rl = relation_weights()
+    ap.add_argument("--relation", default=str(_rl) if _rl else "",
                     help="learned exhaust->rocket relation model (YOLO-pose); 'none' = off")
-    _lo = ROOT / "weights" / "sot_vittrack_2023sep.onnx"
-    ap.add_argument("--lockon", default=str(_lo) if _lo.exists() else "",
+    _lo = lockon_weights()
+    ap.add_argument("--lockon", default=str(_lo) if _lo else "",
                     help="VitTrack ONNX for the appearance lock-on (follows the target between detections); 'none' = off")
     ap.add_argument("--tracker", default="hybrid", choices=["rules", "pf", "hybrid"], help="hybrid (default: both trackers, per-frame arbitration), rule-based only, or particle filter only")
     ap.add_argument("--ablate", default="", help="comma list of RocketTracker class flags to switch off (ablation)")

@@ -1,0 +1,14 @@
+# rocketrt runtime dependencies (tested: Python 3.12, Ubuntu 22.04 on WSL2 and native Windows paths, RTX 4080 Laptop).
+#
+# 1) Install PyTorch first, matching your NVIDIA driver / CUDA (see https://pytorch.org/get-started/locally/), e.g.
+#      pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126
+#    (tested with torch 2.14.1+cu126, torchvision 0.29.1). Without an NVIDIA GPU, the CPU build works but is slow.
+# 2) Then:  pip install -r requirements.txt
+ultralytics==8.4.230
+opencv-python>=4.10        # needs cv2.TrackerVit (tested 5.1.0.95)
+numpy>=1.26
+Flask>=3.0
+Pillow>=10
+#
+# Optional: TensorRT engines (about 3x faster; build once per machine with `python tools/build_engines.py`):
+#   pip install onnx onnxslim tensorrt-cu12==10.7.0

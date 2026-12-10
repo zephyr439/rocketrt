@@ -15,7 +15,7 @@ def _txt(img, s, org, scale, color, thick=1):
     cv2.putText(img, s, org, cv2.FONT_HERSHEY_SIMPLEX, scale, color, thick, cv2.LINE_AA)
 
 
-class InsetView:
+class InsetViewV1:
     """Virtual camera operator for the lock-on inset: frame generously, change the zoom rarely.
 
     - Framing: the whole visible rocket. Following an exhaust, the box covers the flame AND room for the body
@@ -183,12 +183,214 @@ class InsetView:
         return self.c, self.half
 
 
+class InsetView:
+    """Virtual camera operator for the lock-on inset: TARGET-LOCKED stabilisation.
+
+    The view follows the rocket's PIXELS, not the (noisy) detection box:
+    - relative motion: each frame, the patch around the target (~1.25x its size, where the rocket dominates) is
+      phase-correlated with the same place in the previous frame -> the target's exact frame-to-frame motion
+      (camera shake + its own flight); the view moves by exactly that, so the rocket stays still in the inset;
+    - absolute position: the detection box centre corrects slow drift with a small gain (box jitter of tens of
+      pixels -- nose lost in glare, flame merged into the mask -- does not reach the view); when the patch
+      correlation is unreliable, the box gets more weight;
+    - framing: target centred, view side = 2x its extent; zoom holds and changes only when needed (out when it
+      fills > 80% of the view, in when it stayed < 30% for 2 s), eased and rate-limited;
+    - the target box never leaves the inner 88% of the view; a push moves the filter state with it (no bounce);
+    - lost: glides along the predicted path / to a stop, widening slowly; re-acquired: moves there only after the
+      track is confirmed for 4 frames (12 if far from the view), with a short ease.
+    """
+    CONFIRM, CONFIRM_FAR = 4, 12
+    OUT_AT, IN_AT = 0.80, 0.30          # occupancy (target half-extent / view half) that triggers a zoom
+    MARGIN = 0.50                       # nominal occupancy: view side = 2x the target extent
+    MIN_HALF = 80.0                     # never magnify more than ~2x
+    EDGE = 0.88                         # containment: target box inside this share of the half view
+    PATCH = 96                          # correlation patch resolution
+
+    def __init__(self, fps=30.0):
+        self.fps = float(fps)
+        f = 30.0 / self.fps
+        self.kappa_ok = 1.0 - (1.0 - 0.08) ** f          # drift correction towards the box (correlation ok)
+        self.kappa_bad = 1.0 - (1.0 - 0.35) ** f         # correlation unreliable: follow the box more
+        self.kappa_fast = 1.0 - (1.0 - 0.30) ** f        # target far off the centre: re-centre quickly
+        self.ease_k = float(np.exp(-1.0 / (0.12 * self.fps)))
+        w = 1.0 / (0.15 * self.fps)
+        self.k, self.d = w * w, 2.0 * w                  # spring, only for the lost-mode glide
+        self._win = cv2.createHanningWindow((self.PATCH, self.PATCH), cv2.CV_32F)
+        self.reset()
+
+    def reset(self):
+        self.c = self.v = None
+        self.p = self.pv = None         # target position estimate (screen) and its per-frame motion
+        self.ease = np.zeros(2)
+        self.half = self.goal = None
+        self.mode, self.lost, self.pending = None, 0, 0
+        self.hist = []
+        self.over = 0
+        self.last_half = None
+        self._patch = None              # (image, centre, side) of the previous frame's target patch
+
+    def camera(self, shift):            # global camera motion is not used: the target patch is what counts
+        return
+
+    def stabilise(self, gray_frame):     # superseded (done inside update)
+        return
+
+    _target = staticmethod(InsetViewV1._target)
+
+    def _cut(self, gray, c, side):
+        h, w = gray.shape[:2]
+        side = int(max(16, min(side, h, w)))
+        x0 = int(np.clip(c[0] - side / 2, 0, w - side))
+        y0 = int(np.clip(c[1] - side / 2, 0, h - side))
+        g = gray[y0:y0 + side, x0:x0 + side]
+        return cv2.resize(g, (self.PATCH, self.PATCH), interpolation=cv2.INTER_AREA).astype(np.float32), \
+            np.array([x0 + side / 2.0, y0 + side / 2.0]), side
+
+    def _zoom(self, ext):
+        """Keep the target at a steady size in the view (nominal: extent = MARGIN x view half).
+
+        Growing (the camera zooms in / the rocket comes closer) is followed quickly: a robust recent size (75th
+        percentile of the last 0.3 s, so one-frame length outliers do not count) beyond 1.2x the held size sets a
+        new goal, and when the box is about to fill the view the goal jumps at once; the ease is fast (~0.15 s,
+        up to 15 %/frame). Shrinking is followed slowly and only when it lasts (90th percentile of the last 1 s
+        below 70 % of the held size; ~0.6 s ease, at most 3 %/frame), so the zoom does not pump on noisy sizes."""
+        self.hist.append(ext)
+        self.hist = self.hist[-int(2 * self.fps):]
+        f = 30.0 / self.fps
+        held = self.goal * self.MARGIN                        # target extent the current goal is framed for
+        short = self.hist[-max(3, int(0.3 * self.fps)):]
+        s_now = float(np.percentile(short, 75))
+        grow = False
+        if s_now > 1.2 * held:
+            self.goal, grow = s_now / self.MARGIN, True
+        if ext > 0.9 * self.half:                             # about to overflow the view: make room now
+            self.goal, grow = max(self.goal, ext / self.MARGIN), True
+        long = self.hist[-max(3, int(1.0 * self.fps)):]
+        if not grow and len(long) >= int(1.0 * self.fps) and float(np.percentile(long, 90)) < 0.7 * held:
+            self.goal = max(self.MIN_HALF, float(np.percentile(long, 90)) / self.MARGIN)
+        r = float(np.log(self.goal / self.half))
+        if abs(r) < 0.01:
+            self.half = self.goal
+            return
+        if r > 0:
+            step = min(r * (1.0 - np.exp(-1.0 / (0.15 * self.fps))), 0.15 * f)
+        else:
+            step = max(r * (1.0 - np.exp(-1.0 / (0.6 * self.fps))), -0.03 * f)
+        self.half *= float(np.exp(step))
+
+    def _contain(self, lo, hi):
+        m = self.EDGE * self.half
+        d = np.zeros(2)
+        for k in range(2):
+            if hi[k] - lo[k] >= 2 * m:
+                d[k] = (lo[k] + hi[k]) / 2.0 - self.c[k]
+            elif hi[k] > self.c[k] + m:
+                d[k] = hi[k] - m - self.c[k]
+            elif lo[k] < self.c[k] - m:
+                d[k] = lo[k] + m - self.c[k]
+        if np.any(d):
+            self.c = self.c + d
+            self.p = self.p + d                               # the estimate moves with the view: no bounce back
+
+    def _start(self, tc, ext):
+        self.p, self.pv = tc.copy(), np.zeros(2)
+        self.c, self.v = tc.copy(), np.zeros(2)
+        self.half = self.goal = max(self.MIN_HALF, ext / self.MARGIN)
+        self.mode, self.hist, self.ease = "track", [ext], np.zeros(2)
+        self._patch = None
+
+    def update(self, st: TrackState, gray=None):
+        tracked = st.axis is not None
+        if tracked:
+            tc, ext, lo, hi = self._target(st)
+            tc = np.asarray(tc, np.float64)
+        if self.c is None:
+            if not tracked:
+                return None
+            self._start(tc, ext)
+            if gray is not None:
+                self._patch = self._cut(gray, self.p, 2.5 * ext)
+            return self.c, self.half
+        if tracked and self.mode == "lost":
+            self.pending += 1
+            far = float(np.linalg.norm(tc - self.c)) > 1.5 * self.half
+            if self.pending < (self.CONFIRM_FAR if far else self.CONFIRM):
+                tracked = False
+            else:                                             # re-found: glide over from where the view is
+                old = self.c.copy()
+                self.mode, self.pending, self.lost = "track", 0, 0
+                self.p, self.pv = tc.copy(), np.zeros(2)
+                self.ease = old - tc
+                self.hist = [ext]
+                self.goal = max(self.goal, ext / self.MARGIN)
+                self._patch = None
+        if tracked:
+            self.mode, self.lost = "track", 0
+            self.last_half = self.half
+            # relative motion of the target's pixels since the previous frame
+            ok, dmov = False, self.pv
+            if gray is not None and self._patch is not None:
+                prev, pc, side = self._patch
+                cur = self._cut(gray, pc, side)[0]
+                (dx, dy), resp = cv2.phaseCorrelate(prev, cur, self._win)
+                dm = np.array([dx, dy]) * (side / float(self.PATCH))
+                if resp > 0.1 and float(np.linalg.norm(dm)) < 0.3 * side:
+                    ok, dmov = True, dm
+            pp = self.p + dmov
+            r = tc - pp
+            if float(np.linalg.norm(r)) > 0.6 * self.half:    # the box jumped (re-sized / other end): re-centre
+                self.ease = self.ease + (pp - tc)
+                pn = tc.copy()
+            else:
+                # small offsets (box jitter) are corrected slowly; a persistent offset (the patch drifted with a
+                # textured background, a fast camera move) is pulled back to the centre quickly
+                k0 = self.kappa_ok if ok else self.kappa_bad
+                e = float(np.linalg.norm(r)) / self.half
+                k = k0 + (self.kappa_fast - k0) * float(np.clip((e - 0.10) / 0.20, 0.0, 1.0))
+                pn = pp + max(k0, k) * r
+            self.pv = 0.7 * self.pv + 0.3 * (pn - self.p)
+            self.p = pn
+            self.ease = self.ease * self.ease_k
+            c_new = self.p + self.ease
+            self.v = c_new - self.c
+            self.c = c_new
+            self._zoom(ext)
+            self._contain(lo, hi)
+            if gray is not None:
+                self._patch = self._cut(gray, self.p, max(2.5 * ext, 40.0))
+            return self.c, self.half
+        # lost (or not yet confirmed): glide on screen along the prediction, widen slowly; else to a stop
+        self._patch = None
+        if self.mode != "lost":
+            self.mode, self.pending = "lost", 0
+        self.lost += 1
+        if self.lost > 8 * self.fps:
+            self.reset()
+            return None
+        base = self.last_half or self.half
+        self.goal = base * (1.0 + 0.6 * min(1.0, self.lost / (1.5 * self.fps)))
+        if st.status == "SEARCH" and st.pred is not None:
+            aim = np.asarray(st.pred[0], np.float64)
+            a = self.k * (aim - self.c) - self.d * self.v
+            self.v = self.v + a
+            sp = float(np.linalg.norm(self.v))
+            vmax = 0.1 * self.half + 2.0
+            if sp > vmax:
+                self.v *= vmax / sp
+        else:
+            self.v = self.v * 0.85
+        self.c = self.c + self.v
+        self.p, self.pv = self.c.copy(), np.zeros(2)
+        r = float(np.log(self.goal / self.half))
+        self.half *= float(np.exp(np.clip(r / (0.6 * self.fps / 3.0), -0.02, 0.02)))
+        return self.c, self.half
+
 def _inset(frame, st: TrackState, size, view=None, gray=None):
     """Crop around the target, apply CLAHE on luminance, upscale; returns None if no target."""
     if st.axis is None and (view is None or view.c is None):
         return None
     if view is not None:
-        cv = view.update(st)
+        cv = view.update(st, gray) if isinstance(view, InsetView) else view.update(st)
         if cv is None:
             return None
         if gray is not None:
@@ -198,17 +400,32 @@ def _inset(frame, st: TrackState, size, view=None, gray=None):
         c = st.axis.center
         half = max(24.0, 0.75 * st.axis.length, 2.5 * st.axis.width)
     h, w = frame.shape[:2]
-    side = int(min(2 * half, h, w))
-    # a fixed-size window slid inside the frame (clipping it at the border would change the zoom)
-    x0 = int(np.clip(c[0] - side / 2, 0, w - side))
-    y0 = int(np.clip(c[1] - side / 2, 0, h - side))
-    x1, y1 = x0 + side, y0 + side
-    if side < 8:
-        return None
-    crop = frame[y0:y1, x0:x1]
-    lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
-    lab[..., 0] = _clahe.apply(lab[..., 0])
-    enh = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    if isinstance(view, InsetView):
+        # the virtual camera may look past the frame border (filled dark): a rocket at the edge of the picture
+        # stays centred in the inset instead of bumping against the inset's edge as the shot shakes
+        side = int(min(2 * half, max(h, w)))
+        if side < 8:
+            return None
+        x0, y0 = int(round(c[0] - side / 2)), int(round(c[1] - side / 2))
+        x1, y1 = x0 + side, y0 + side
+        sx0, sy0, sx1, sy1 = max(0, x0), max(0, y0), min(w, x1), min(h, y1)
+        enh = np.full((side, side, 3), 24, np.uint8)
+        if sx1 - sx0 >= 2 and sy1 - sy0 >= 2:
+            lab = cv2.cvtColor(frame[sy0:sy1, sx0:sx1], cv2.COLOR_BGR2LAB)
+            lab[..., 0] = _clahe.apply(lab[..., 0])
+            enh[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    else:
+        side = int(min(2 * half, h, w))
+        # a fixed-size window slid inside the frame (clipping it at the border would change the zoom)
+        x0 = int(np.clip(c[0] - side / 2, 0, w - side))
+        y0 = int(np.clip(c[1] - side / 2, 0, h - side))
+        x1, y1 = x0 + side, y0 + side
+        if side < 8:
+            return None
+        crop = frame[y0:y1, x0:x1]
+        lab = cv2.cvtColor(crop, cv2.COLOR_BGR2LAB)
+        lab[..., 0] = _clahe.apply(lab[..., 0])
+        enh = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
     s = size / max(enh.shape[:2])
     enh = cv2.resize(enh, (max(1, int(enh.shape[1] * s)), max(1, int(enh.shape[0] * s))), interpolation=cv2.INTER_LINEAR)
     if st.axis is not None and (view is None or view.mode == "track"):

@@ -15,6 +15,9 @@ class RelationModel:
     def __init__(self, weights, device=0, half=True, imgsz=640):
         from ultralytics import YOLO
         self.model = YOLO(str(weights), task="pose")
+        from .paths import cuda_available
+        if not cuda_available():
+            device, half = "cpu", False
         self.device, self.half, self.imgsz = device, half, imgsz
         self.desc = f"relation/{Path(weights).suffix[1:]} {imgsz}"
 
