@@ -18,6 +18,7 @@ plume is not mistaken for backlight. Then per-type rules (RULES), any one firing
   night  dark picture with a strong light in the background
   glint  dense specular specks (sun glitter on water)
   glow   dark object / ground under a bright, smooth sky (silhouette at dawn / dusk)
+  skyglow  the same when nothing clips (tone-mapped video): much brighter featureless sky over a dark foreground
 Each rule gives a score in [0, 1] (0.5 on its threshold); the backlight score is the largest.
 Thresholds: chosen on the client set + test_web2 / test_web frames (coarse labels data/backlight_labels.json) so that
 each rule keeps >= 95 % of its own type while firing as rarely as possible on normal frames.
@@ -232,17 +233,22 @@ def measure(img_bgr, targets=None, attached="auto"):
 
 
 #   (feature, ">=" or "<=", threshold, ramp half-width)    score 0.5 exactly at the threshold
+# dict order = priority of the reported type when several rules are equally sure (most specific first)
 RULES = {
-    "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
-    "night": [("mean", "<=", 105.0, 15.0), ("bg_blob", ">=", 0.003, 0.002)],  # dark frame, strong light in the background
-    "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
     "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004)],  # soft picture + clipped light source
     "sky":   [("bg_sat", ">=", 0.15, 0.05)],                                  # >= 15 % of the background clipped white
     "glow":  [("p1", "<=", 54.0, 10.0), ("bright", "<=", 0.137, 0.05),       # dark object / ground under a glowing,
               ("top_bottom", ">=", 20.0, 8.0), ("glare_smooth", ">=", 0.65, 0.08)],  # smooth sky
+    # tone-mapped footage where nothing clips (no pixel >= 235): a much brighter, featureless sky over a dark
+    # foreground. Added after test_web3 CRS-21 (sun behind the tower, graded NASA drone video) was missed; fires on
+    # none of the 1481 labelled normal frames.
+    "skyglow": [("top_bottom", ">=", 60.0, 10.0), ("glare_smooth", "<=", 0.1, 0.05), ("p1", "<=", 60.0, 10.0)],
+    "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
+    "night": [("mean", "<=", 105.0, 15.0), ("bg_blob", ">=", 0.003, 0.002)],  # dark frame, strong light in the background
+    "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
 }
-TYPES_ZH = {"glint": "水面反光", "night": "夜间强光", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
-            "glow": "辉光剪影"}
+TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
+            "glow": "辉光剪影", "skyglow": "天空泛白"}
 
 
 def cues(f):
