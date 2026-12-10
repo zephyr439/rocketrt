@@ -195,9 +195,11 @@ def measure(img_bgr, targets=None, attached="auto"):
                     # larger: only a streak (exhaust plume) is the object's; a compact blob is the sun / a light
                     # source right behind the object -- the most backlit case of all, never masked
                     x, y, bw, bh = st0[l, :4]
-                    yy, xx = np.nonzero(lab0[y:y + bh, x:x + bw] == l)
-                    ev = np.linalg.eigvalsh(np.cov(np.stack([xx, yy]).astype(np.float32)))
-                    if ev[1] >= ATTACH_ELONG ** 2 * max(ev[0], 1e-6):
+                    mo = cv2.moments((lab0[y:y + bh, x:x + bw] == l).view(np.uint8), binaryImage=True)
+                    c20, c02, c11 = mo["mu20"], mo["mu02"], mo["mu11"]    # principal axes of the region
+                    r = np.sqrt(((c20 - c02) / 2) ** 2 + c11 ** 2)
+                    lo, hi = (c20 + c02) / 2 - r, (c20 + c02) / 2 + r
+                    if hi >= ATTACH_ELONG ** 2 * max(lo, 1e-6):
                         keep.append(l)
             touch = np.array(keep, np.int32)
             if len(touch):
@@ -300,7 +302,10 @@ if __name__ == "__main__":       # python -m rocketrt.backlight picture.jpg [x0 
     import time
     im = cv2.imread(sys.argv[1])
     box = [float(v) for v in sys.argv[2:6]] if len(sys.argv) >= 6 else None
+    t = targets_from_boxes(box, im.shape)
+    analyze(im, t)                                        # the first call includes OpenCV start-up
     t0 = time.perf_counter()
-    r = analyze(im, targets_from_boxes(box, im.shape))
+    r = analyze(im, t)
     ms = (time.perf_counter() - t0) * 1e3
-    print(f"backlit={r.backlit}  score={r.score:.3f}  type={r.cue if r.backlit else '-'}  ({ms:.1f} ms, first call)")
+    print(f"backlit={r.backlit}  score={r.score:.3f}  type={r.cue if r.backlit else '-'} "
+          f"{TYPES_ZH.get(r.cue, '') if r.backlit else ''}  ({ms:.1f} ms)")
