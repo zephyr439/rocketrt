@@ -1,4 +1,4 @@
-"""Is the photographed object backlit?  Fast CPU judgement (about 2-3 ms per 1080p picture, one thread), any object
+"""Is the photographed object backlit?  Fast CPU judgement (about 3-4 ms per 1080p picture, one thread), any object
 (rocket today, aircraft etc. later), from the picture plus where the object is (a detection box from any detector).
 
     from rocketrt.backlight import is_backlit, backlight_score
@@ -19,6 +19,8 @@ plume is not mistaken for backlight. Then per-type rules (RULES), any one firing
   glint  dense specular specks (sun glitter on water)
   glow   dark object / ground under a bright, smooth sky (silhouette at dawn / dusk)
   skyglow  the same when nothing clips (tone-mapped video): much brighter featureless sky over a dark foreground
+  subject  open sky around the object and the object clearly darker than that sky (its unlit side faces the camera);
+           needs the object box -- in a plain blue sky nothing else shows the light direction
 Each rule gives a score in [0, 1] (0.5 on its threshold); the backlight score is the largest.
 Thresholds: chosen on the client set + test_web2 / test_web frames (coarse labels data/backlight_labels.json) so that
 each rule keeps >= 95 % of its own type while firing as rarely as possible on normal frames.
@@ -138,7 +140,8 @@ def measure(img_bgr, targets=None, attached="auto"):
     n = g.size
     f = {"p1": _pct(cum, n, 0.01), "p5": _pct(cum, n, 0.05), "p50": _pct(cum, n, 0.50), "p75": _pct(cum, n, 0.75),
          "p95": _pct(cum, n, 0.95), "mean": float(gf.mean())}
-    f["colour"] = float(cv2.mean(cv2.cvtColor(small, cv2.COLOR_BGR2HSV))[1])        # mean saturation (0..255)
+    hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
+    f["colour"] = float(cv2.mean(hsv)[1])                                       # mean saturation (0..255)
     mag = cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3))
     f["contrast"] = float(mag.mean())
     # smooth bright area (veiling glow): large-scale blur on a 1/8 image, gradient inside its brightest 10 %
@@ -216,6 +219,7 @@ def measure(img_bgr, targets=None, attached="auto"):
     # object-centred (informative, not used by the rules yet): surround minus object brightness, clipped surround,
     # distance of the largest clipped background blob in object sizes
     f["silh"] = f["ring_sat"] = f["src_dist"] = np.nan
+    f["sky_v"] = f["sky_std"] = f["obj_px"] = f["obj_rel"] = np.nan
     if objs:
         b = max(objs, key=lambda t: t.score)
         x0, y0, x1, y1 = np.asarray(b.box, np.float32) * sc
@@ -231,6 +235,26 @@ def measure(img_bgr, targets=None, attached="auto"):
         if n3 > 1:
             i = 1 + int(np.argmax(st3[1:, cv2.CC_STAT_AREA]))
             f["src_dist"] = float(np.hypot(cen3[i][0] - (x0 + x1) / 2, cen3[i][1] - (y0 + y1) / 2) / L)
+        # ---- the object itself against the sky right around it (open-sky shots: nothing in the background shows
+        # the light direction, only the object does -- a backlit body shows its unlit side, darker than the sky).
+        # Brightness = V (max of B, G, R): a saturated blue sky is dark in grey levels but bright to the eye.
+        vw = hsv[Y0:Y1, X0:X1, 2]
+        sky = ring & (vw < 245)
+        if sky.sum() >= 20:
+            cw = small[Y0:Y1, X0:X1]
+            idx = np.flatnonzero(sky)
+            idx = idx[:: max(1, len(idx) // 4000)]                   # a sample is enough for the medians
+            sky_bgr = np.median(cw.reshape(-1, 3)[idx].astype(np.float32), axis=0)
+            sv = vw.ravel()[idx].astype(np.float32)
+            f["sky_v"], f["sky_std"] = float(np.median(sv)), float(sv.std())
+            bx0, by0 = int(max(0, x0)) - X0, int(max(0, y0)) - Y0        # only the box itself is searched
+            bx1, by1 = int(min(W, x1 + 1)) - X0, int(min(H, y1 + 1)) - Y0
+            cb, vb, mb = cw[by0:by1, bx0:bx1], vw[by0:by1, bx0:bx1], bm[by0:by1, bx0:bx1]
+            dd = cb.astype(np.float32) - sky_bgr
+            o = mb & ((dd * dd).sum(axis=2) > 900) & (vb < 245)       # object pixels: unlike the sky (> 30), not clipped
+            f["obj_px"] = float(o.sum() / max(1, mb.sum()))
+            if o.sum() >= max(6, 0.03 * mb.sum()):
+                f["obj_rel"] = float(np.median(vb[o]) / max(f["sky_v"], 1.0))
     return f
 
 
@@ -245,12 +269,15 @@ RULES = {
     # foreground. Added after test_web3 CRS-21 (sun behind the tower, graded NASA drone video) was missed; fires on
     # none of the 1481 labelled normal frames.
     "skyglow": [("top_bottom", ">=", 60.0, 10.0), ("glare_smooth", "<=", 0.1, 0.05), ("p1", "<=", 60.0, 10.0)],
+    # open sky around the object (uniform, bright): only the object shows the light -- its unlit side faces the
+    # camera when it is darker than the sky right around it (client question 2026-12-10: blue sky + body)
+    "subject": [("obj_rel", "<=", 0.85, 0.05), ("sky_std", "<=", 25.0, 8.0), ("sky_v", ">=", 100.0, 20.0)],
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
     "night": [("mean", "<=", 105.0, 15.0), ("bg_blob", ">=", 0.003, 0.002)],  # dark frame, strong light in the background
     "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
-            "glow": "辉光剪影", "skyglow": "天空泛白"}
+            "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光"}
 
 
 def cues(f):
