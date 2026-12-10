@@ -2,7 +2,7 @@
 
 Engines are tied to the GPU model, driver and TensorRT version, so they are not shipped; the repository has the
 portable .pt weights. This exports, next to them in weights/:
-  rocket_seg_v3_full.engine  (544x960, full frame)   rocket_seg_v3_roi.engine  (640x640, tracked region)
+  rocket_seg_v3r2_full.engine  (544x960, full frame)   rocket_seg_v3r2_roi.engine  (640x640, tracked region)
   rocket_obb_full.engine     (544x960)               rocket_obb_roi.engine     (640x640)
   rocket_rel.engine          (640x640)
 rocketrt.run / rocketrt.app pick them up automatically (rocketrt/paths.py). Needs: pip install onnx onnxslim tensorrt-cu12
@@ -16,8 +16,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 W = ROOT / "weights"
 JOBS = [  # (source .pt, engine name, input size, task)
-    ("rocket_seg_v3.pt", "rocket_seg_v3_full", (544, 960), "segment"),
-    ("rocket_seg_v3.pt", "rocket_seg_v3_roi", 640, "segment"),
+    ("rocket_seg_v3r2.pt", "rocket_seg_v3r2_full", (544, 960), "segment"),
+    ("rocket_seg_v3r2.pt", "rocket_seg_v3r2_roi", 640, "segment"),
     ("rocket_obb.pt", "rocket_obb_full", (544, 960), "obb"),
     ("rocket_obb.pt", "rocket_obb_roi", 640, "obb"),
     ("rocket_rel.pt", "rocket_rel", 640, "pose"),

@@ -733,7 +733,7 @@ def main():
     ap = argparse.ArgumentParser()
     from .paths import seg_weights
     ap.add_argument("--weights", default=str(seg_weights() or ""),
-                    help="default: weights/rocket_seg_v3_full.engine if built (tools/build_engines.py), else rocket_seg_v3.pt")
+                    help="default: weights/rocket_seg_v3r2_full.engine if built (tools/build_engines.py), else rocket_seg_v3r2.pt")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--tracker", default="hybrid", choices=["rules", "pf", "hybrid"])

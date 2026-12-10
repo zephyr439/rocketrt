@@ -223,6 +223,10 @@ class Pipeline:
             # exhaust-only track of the filter that never saw the rocket body, while the rule-based tracker has
             # nothing: typically the smoke column / a lit cloud after the rocket left -- show no box
             return 0
+        if sa and not sb and A.status == "COAST" and self.trks[0].mode == "body" and A.hits < 3:
+            # the rule-based tracker locked on something for 1-2 frames and lost it at once, and the filter never
+            # took it up: too little evidence for a coasting box (v3r: a launch-tower mast after lift-off)
+            return 1
         return 1 if sb else 0
 
     def _flames(self, trk, lock, idx, cbox, frame, cache):

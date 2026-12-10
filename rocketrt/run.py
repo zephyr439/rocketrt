@@ -29,7 +29,7 @@ def main():
     from .paths import lockon_weights, obb_weights, relation_weights, seg_weights
     _seg = seg_weights()                                     # v3: body + exhaust classes
     ap.add_argument("--weights", default=str(_seg) if _seg else "",
-                    help="default: weights/rocket_seg_v3_full.engine if built (tools/build_engines.py), else rocket_seg_v3.pt")
+                    help="default: weights/rocket_seg_v3r2_full.engine if built (tools/build_engines.py), else rocket_seg_v3r2.pt")
     ap.add_argument("--out", default="")
     ap.add_argument("--log", default="")
     ap.add_argument("--show", action="store_true")

@@ -18,8 +18,9 @@ def _first(*names):
 
 
 def seg_weights():
-    """Main detector (YOLO11s-seg, classes: 0 rocket body, 1 exhaust)."""
-    return _first("rocket_seg_v3_full.engine", "rocket_seg_v3.pt")
+    """Main detector (YOLO11s-seg, classes: 0 rocket body, 1 exhaust). v3r2: v3 fine-tuned with rotated (tilted /
+    sideways / inverted) and degraded (blur / low-res) copies; v3 is the fallback if v3r2 is missing."""
+    return _first("rocket_seg_v3r2_full.engine", "rocket_seg_v3r2.pt", "rocket_seg_v3_full.engine", "rocket_seg_v3.pt")
 
 
 def obb_weights():
