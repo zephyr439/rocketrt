@@ -1,0 +1,29 @@
+# Whitelist: everything is ignored except the code, docs, the portable weights and the licence notes.
+# Videos, frames, training data, renders and machine-specific TensorRT engines stay local
+# (sample videos: GitHub release asset, `python tools/get_samples.py`).
+/*
+!/.gitignore
+!/README.md
+!/REPORT_2026-12-10.md
+!/requirements.txt
+!/run_demo.bat
+!/demo.sh
+!/rocketrt/
+!/tools/
+!/weights/
+/weights/*
+!/weights/rocket_seg_v3.pt
+!/weights/rocket_obb.pt
+!/weights/rocket_rel.pt
+!/weights/sot_vittrack_2023sep.onnx
+!/data/
+/data/*
+!/data/test_web/
+/data/test_web/*
+!/data/test_web/MANIFEST.md
+!/data/test_web2/
+/data/test_web2/*
+!/data/test_web2/MANIFEST.md
+__pycache__/
+*.pyc
+*.engine
