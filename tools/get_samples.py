@@ -2,7 +2,7 @@
 
 The web demo lists them in three groups: the original training set, public footage collected later (partly used
 for training) and public footage never used for training. Licences / sources: data/test_web*/MANIFEST.md.
-usage: python tools/get_samples.py        (uses the GitHub CLI `gh` if installed and logged in; for a private
+usage: python tools/get_samples.py [--keep]   (--keep: keep data/samples.zip after unpacking; uses the GitHub CLI `gh` if installed and logged in; for a private
                                            repository either that or a token in the GITHUB_TOKEN variable)
 """
 import json
@@ -53,6 +53,8 @@ def main():
             if not n.startswith("data/") or ".." in Path(n).parts:
                 sys.exit(f"unexpected path in archive: {n}")
         z.extractall(ROOT)
+    if "--keep" not in sys.argv:
+        zp.unlink()                                  # the videos are unpacked; the archive is not needed any more
     print(f"unpacked {len(names)} files into data/. Start the demo: python -m rocketrt.app")
 
 
