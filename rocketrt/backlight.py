@@ -33,7 +33,8 @@ from dataclasses import dataclass, field
 import cv2
 import numpy as np
 
-THUMB_W = 480
+THUMB_W = 480            # full analysis width (the rules were set on it)
+DEFAULT_WIDTH = 240      # default: half of it, about 40 % faster, same blind-label recall (small objects -> THUMB_W)
 # light the object makes itself, when only a box is given: a clipped region touching the box counts as the object's
 # if it is a streak (exhaust plume: long / short axis >= ATTACH_ELONG) of at most ATTACH_ELONG_MAX box areas, or a tiny
 # speck (<= ATTACH_MAX box areas). A compact blob there is the sun right behind the object -- never masked.
@@ -41,7 +42,8 @@ ATTACH_MAX = 0.1
 ATTACH_ELONG_MAX = 12.0
 ATTACH_ELONG = 2.0
 _TOPHAT_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
-RAMP_SCALE = 2.0         # rule ramps: half-width x this around each threshold (0.5 stays exactly on the threshold)
+RAMP_SCALE = 2.0
+SMALL_OBJECT_PX = 24     # fast mode (width < THUMB_W): objects shorter than this at that width are analysed at full width         # rule ramps: half-width x this around each threshold (0.5 stays exactly on the threshold)
 
 
 LEVELS = [(0.2, 0, "顺光/正常"), (0.5, 1, "轻微逆光/侧逆光"), (0.9, 2, "逆光"), (9.9, 3, "强逆光")]
@@ -172,7 +174,8 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     f["colour"] = float(cv2.mean(hsv)[1])                                       # mean saturation (0..255)
     mag = cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3))
-    f["contrast"] = float(mag.mean())
+    # gradients per pixel grow when the picture is shrunk: bring the value to the 480-px scale the rules were set on
+    f["contrast"] = float(mag.mean()) * (W / 480.0) ** 0.46
     # smooth bright area (veiling glow): large-scale blur on a 1/8 image, gradient inside its brightest 10 %
     tiny = cv2.resize(gf, (max(4, W // 8), max(4, H // 8)), interpolation=cv2.INTER_AREA)
     tb = cv2.GaussianBlur(tiny, (0, 0), sigmaX=W / 96)
@@ -180,10 +183,14 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     f["glare_smooth"] = float(mag[bl >= np.percentile(tb, 90) - 1e-3].mean() / (f["contrast"] + 1e-6))
     f["bright"] = float((g > max(180.0, f["p75"])).mean())
     f["top_bottom"] = float(gf[: H // 3].mean() - gf[2 * H // 3:].mean())
-    th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, _TOPHAT_K)
+    kt = 7 if W == 480 else max(3, int(round(7 * W / 480.0)) | 1)      # speck size scales with the analysis width
+    th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, _TOPHAT_K if kt == 7 else
+                          cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
     spk = ((th > 40) & (g >= max(f["p95"], 160))).astype(np.uint8)
     n2, _, st2, _ = _cc(spk)
-    f["glint"] = float((st2[1:, cv2.CC_STAT_AREA] <= 12).sum() / n * 1e4) if n2 > 1 else 0.0
+    amax_spk = 12.0 * (W / 480.0) ** 2
+    # specks per 10 000 pixels of the 480-px picture
+    f["glint"] = float((st2[1:, cv2.CC_STAT_AREA] <= max(2.0, amax_spk)).sum() / (n * (480.0 / W) ** 2) * 1e4) if n2 > 1 else 0.0
 
     # ---- the object and its own light are not background
     def region(t):
@@ -367,8 +374,18 @@ def cues(f):
 def analyze(img_bgr, targets=None, attached="auto", width=None):
     """Full result (score, strongest rule, all rule scores, features). targets: Target list (see targets_from_boxes),
     rocketrt.detector detections, or None (whole picture = background: a white object or exhaust may then look like
-    clipped sky -> more false alarms, never fewer hits). width: analysis width in pixels (default THUMB_W = 480;
-    240 = fast mode, about 40 % less time, 98.8 % of the decisions unchanged on the labelled frames)."""
+    clipped sky -> more false alarms, never fewer hits). width: analysis width in pixels (default DEFAULT_WIDTH =
+    240, with objects smaller than SMALL_OBJECT_PX there analysed at THUMB_W = 480; pass 480 for the full width)."""
+    width = width or DEFAULT_WIDTH
+    if width < THUMB_W and targets:
+        # fast mode: a small object would be only a few pixels wide at the reduced width -- its own brightness can no
+        # longer be measured, so such pictures are analysed at the full width
+        t0 = targets_from_dets(targets) if not isinstance(targets[0], Target) else targets
+        objs = [t for t in t0 if t.kind != "attached"]
+        if objs:
+            b = max(objs, key=lambda t: t.score)
+            if max(b.box[2] - b.box[0], b.box[3] - b.box[1]) * width / img_bgr.shape[1] < SMALL_OBJECT_PX:
+                width = THUMB_W
     f = measure(img_bgr, targets, attached, width)
     c = cues(f)
     k = max(c, key=c.get)
@@ -383,7 +400,7 @@ def backlight_score(img_bgr, boxes=None, box_format="xyxy", width=None):
 def is_backlit(img_bgr, boxes=None, box_format="xyxy", thr=0.5, width=None):
     """True if the object is judged backlit. boxes: (x0, y0, x1, y1) pixels, a list of boxes, or None;
     box_format "xyxy" | "xywh" | "xywhn" (YOLO normalised). thr: lower -> fewer backlit shots missed.
-    width: analysis width (default 480; 240 = fast mode)."""
+    width: analysis width (default 240 with a full-width fallback for small objects; 480 = full width)."""
     return backlight_score(img_bgr, boxes, box_format, width) >= thr
 
 
