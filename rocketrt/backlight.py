@@ -41,7 +41,14 @@ DEFAULT_WIDTH = 240      # default: half of it, about 40 % faster, same blind-la
 ATTACH_MAX = 0.1
 ATTACH_ELONG_MAX = 12.0
 ATTACH_ELONG = 2.0
+# lift-off fireball / exhaust: a clipped region of any shape whose centre lies beyond the tail end of the object
+# (along its long axis), up to this many box areas, is the object's own light as well
+ATTACH_TAIL_MAX = 40.0
+ATTACH_TAIL_MIN_MEAN = 80.0     # ... in pictures at least this bright (mean grey level)
 _TOPHAT_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+# blue minus red of the picture's top third above which the sky is deep blue = the camera looks away from the sun
+# (glowing skies toward the sun are whitish or warm: blind labels median -21, front-lit normal videos +32 .. +54)
+SKY_BLUE_MAX = 20.0
 RAMP_SCALE = 2.0
 SMALL_OBJECT_PX = 24     # fast mode (width < THUMB_W): objects shorter than this at that width are analysed at full width         # rule ramps: half-width x this around each threshold (0.5 stays exactly on the threshold)
 
@@ -97,6 +104,7 @@ class Target:
     poly: object = None
     kind: str = "target"
     score: float = 1.0
+    tail: object = None     # optional (x, y) of the exhaust end (a tracker knows it); plain tall boxes: the bottom
 
 
 def targets_from_dets(dets):
@@ -195,6 +203,12 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     f["glare_smooth"] = cv2.mean(mag, mask=gm)[0] / (f["contrast"] + 1e-6)
     f["bright"] = np.count_nonzero(g > max(180.0, f["p75"])) / n
     f["top_bottom"] = cv2.mean(g[: H // 3])[0] - cv2.mean(g[2 * H // 3:])[0]
+    tbgr = cv2.mean(small[: H // 3])
+    f["top_blue"] = tbgr[0] - tbgr[2]          # blue minus red of the top third: a deep blue sky faces away from the sun
+    # share of the picture that is bright daylight-blue sky (a night or dark scene has none)
+    s2 = small[::2, ::2]                                       # every 2nd pixel is plenty for a share of the picture
+    f["day_sky"] = float(np.count_nonzero((s2[..., 0] >= s2[..., 2].astype(np.int16) + 25) & (hsv[::2, ::2, 2] >= 110))
+                         / max(1, s2.shape[0] * s2.shape[1]))
     kt = 7 if W == 480 else max(3, int(round(7 * W / 480.0)) | 1)      # speck size scales with the analysis width
     th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, _TOPHAT_K if kt == 7 else
                           cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
@@ -223,9 +237,11 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
         obj = cv2.dilate(obj, np.ones((k, k), np.uint8))
     f["has_obj"] = float(bool(objs))
     f["has_attached"] = float(any(t.kind == "attached" for t in targets))
+    cc_bg = None                       # clipped background components, if the attach step already labelled them
     if attached == "auto" and objs and not f["has_attached"]:
         clip = ((g >= 235) & (obj == 0)).astype(np.uint8)
-        n0, lab0, st0, _ = _cc(clip)
+        n0, lab0, st0, cen0 = _cc(clip)
+        cc_bg = (n0, lab0, st0, cen0, ())
         if n0 > 1:
             near = np.zeros((H, W), np.uint8)
             amax = amax_streak = 0.0
@@ -238,9 +254,30 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
                 amax_streak += ATTACH_ELONG_MAX * max(1.0, (x1 - x0) * (y1 - y0))
             touch = np.unique(lab0[(near > 0) & (clip > 0)])
             keep = []
+            axes = []                                   # (centre, unit vector to the tail, half length, half width, area)
+            for t in objs:
+                x0, y0, x1, y1 = np.asarray(t.box, np.float32) * sc
+                c = np.array([(x0 + x1) / 2, (y0 + y1) / 2])
+                bw, bh = x1 - x0, y1 - y0
+                if t.tail is not None:
+                    u = np.asarray(t.tail, np.float32) * sc - c
+                    u = u / max(1e-6, float(np.hypot(*u)))
+                elif bh >= 1.3 * bw:
+                    u = np.array([0.0, 1.0])            # upright object: exhaust below
+                else:
+                    u = None
+                axes.append((c, u, max(bw, bh) / 2, max(2.0, min(bw, bh) / 2), max(1.0, bw * bh)))
             for l in touch[touch > 0]:
                 a = st0[l, cv2.CC_STAT_AREA]
-                if a <= amax or a < 3:                 # a speck next to the object: its own highlight
+                tail_side = False
+                for c, u, hl, hw, ab in axes:
+                    # daylight only: at night the exhaust is the only light and does silhouette the body
+                    if u is None or a > ATTACH_TAIL_MAX * ab or f["mean"] < ATTACH_TAIL_MIN_MEAN:
+                        continue
+                    d = cen0[l] - c
+                    along, across = float(d @ u), abs(float(d[0] * u[1] - d[1] * u[0]))
+                    tail_side |= along >= 0.8 * hl and across <= max(3.0 * hw, 0.6 * hl)
+                if a <= amax or a < 3 or tail_side:    # a speck next to the object, or its exhaust / fireball
                     keep.append(l)
                 elif a <= amax_streak:
                     # larger: only a streak (exhaust plume) is the object's; a compact blob is the sun / a light
@@ -253,6 +290,7 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
                     if hi >= ATTACH_ELONG ** 2 * max(lo, 1e-6):
                         keep.append(l)
             touch = np.array(keep, np.int32)
+            cc_bg = (n0, lab0, st0, cen0, touch)
             if len(touch):
                 lut = np.zeros(n0, np.uint8)
                 lut[touch] = 1
@@ -261,6 +299,38 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     bg = obj == 0
     nbg = np.count_nonzero(bg)
     f["bg_sat"] = (np.count_nonzero((g >= 235) & bg) / nbg) if nbg else np.count_nonzero(g >= 235) / n
+    # shape of the largest clipped background region: the sun (or a lamp) is one compact round blob; sun-lit cloud
+    # tops, lift-off smoke and plume fragments are ragged (1 = a disc filling the circle around its centre)
+    f["bg_blob_round"] = f["bg_halo_warm"] = np.nan
+    if cc_bg is None:
+        cl = ((g >= 235) & bg).view(np.uint8)
+        cc_bg = (*_cc(cl), ()) if cl.any() else (0, None, None, None, ())
+    nc, labc, stc, cenc, gone = cc_bg            # the same components as labelling (g >= 235) & bg afresh
+    if nc > 1:
+        areas = stc[:, cv2.CC_STAT_AREA].copy()
+        areas[0] = 0
+        if len(gone):
+            areas[np.asarray(gone)] = 0                                   # attached = the object's own light
+        j = int(np.argmax(areas))
+        if areas[j] > 0:
+            x, y, bw_, bh_ = stc[j, :4]
+            sp = max(1, int(np.sqrt(bw_ * bh_ / 4000.0)))               # big region: a sample of its pixels
+            ys, xs = np.nonzero(labc[y:y + bh_:sp, x:x + bw_:sp] == j)
+            ys, xs = ys * sp, xs * sp
+            r2 = float(((xs + x - cenc[j][0]) ** 2 + (ys + y - cenc[j][1]) ** 2).max())
+            f["bg_blob_round"] = float(stc[j, cv2.CC_STAT_AREA] / (np.pi * max(r2, 1.0)))
+            # colour of the ring around it (1..3 radii): glare of a low sun sits in a warm or white sky, sun-lit
+            # cloud tops sit in blue sky -- (red - blue) / brightness, so a dark ring is not counted as warm
+            rr_, (cx, cy) = np.sqrt(max(r2, 1.0)), cenc[j]
+            ax0, ax1 = int(max(0, cx - 3 * rr_)), int(min(W, cx + 3 * rr_ + 1))
+            ay0, ay1 = int(max(0, cy - 3 * rr_)), int(min(H, cy + 3 * rr_ + 1))
+            st_ = max(1, int(np.sqrt((ay1 - ay0) * (ax1 - ax0) / 1200.0)))  # a sample of ~1200 px is enough
+            yy, xx = np.mgrid[ay0:ay1:st_, ax0:ax1:st_]
+            dd = np.hypot(xx - cx, yy - cy)
+            ann = (dd > rr_) & (dd <= 3 * rr_) & bg[ay0:ay1:st_, ax0:ax1:st_] & (g[ay0:ay1:st_, ax0:ax1:st_] < 235)
+            if np.count_nonzero(ann) >= 10:
+                ca = small[ay0:ay1:st_, ax0:ax1:st_][ann].astype(np.float32)
+                f["bg_halo_warm"] = _q((ca[:, 2] - ca[:, 0]) / (ca.sum(axis=1) + 30.0), 0.5)
     sat = ((g >= 245) & bg).view(np.uint8)
     n3, _, st3, cen3 = _cc(sat) if sat.any() else (0, None, None, None)
     f["bg_blob"] = float(st3[1:, cv2.CC_STAT_AREA].max() / n) if n3 > 1 else 0.0
@@ -275,6 +345,7 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     # object-centred: distance of the largest light source in object sizes, the object against its sky, clarity
     f["silh"] = f["ring_sat"] = f["src_dist"] = np.nan
     f["sky_v"] = f["sky_std"] = f["sky_frac"] = f["obj_px"] = f["obj_rel"] = f["clarity"] = f["lit_frac"] = np.nan
+    f["obj_warm"] = f["obj_npx"] = np.nan
     if objs:
         b = max(objs, key=lambda t: t.score)
         x0, y0, x1, y1 = np.asarray(b.box, np.float32) * sc
@@ -329,6 +400,13 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
             f["lit_frac"] = float((litb & mb).sum() / max(1, mb.sum()))
             if o.sum() >= max(6, 0.03 * mb.sum()):
                 f["obj_rel"] = _q(vb[o], 0.5) / max(f["sky_v"], 1.0)
+                # colour of the object against the sky (red minus blue): a side in its own shadow is lit only by the
+                # blue sky and comes out cooler; sun-lit paint (white, grey or dark) comes out warmer than the sky.
+                # Separates dark paint / soot / distant haze in normal light from a backlit body (normal-lit test
+                # set data/test_normal, 2026-12-10)
+                co = cb[o].astype(np.float32)
+                f["obj_warm"] = _q(co[:, 2] - co[:, 0], 0.5) - float(sky_bgr[2] - sky_bgr[0])
+                f["obj_npx"] = float(o.sum()) * (480.0 / W) ** 2              # object pixels, at the 480 scale
             # clarity of the object: how different it is from the sky (colour distance of its most distinct third)
             # and how large it is (long side in thumbnail pixels; 24 px = 5 % of the picture width)
             if mb.any():
@@ -343,25 +421,41 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
 #   (feature, ">=" or "<=", threshold, ramp half-width)    score 0.5 exactly at the threshold
 # dict order = priority of the reported type when several rules are equally sure (most specific first)
 RULES = {
-    "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004)],  # soft picture + clipped light source
+    "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004),  # soft picture + clipped light source
+              ("bg_blob_round", ">=", 0.2, 0.05)],                             # that is a compact blob, not ragged clouds
+    "sun_glare": [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004),  # or ragged glare of a low sun:
+                  ("bg_halo_warm", ">=", 0.0, 0.015)],                          # in a warm / white sky, not in blue sky
     "sky":   [("bg_sat", ">=", 0.15, 0.05)],                                  # >= 15 % of the background clipped white
     "glow":  [("p1", "<=", 54.0, 10.0), ("bright", "<=", 0.137, 0.05),       # dark object / ground under a glowing,
-              ("top_bottom", ">=", 20.0, 8.0), ("glare_smooth", ">=", 0.65, 0.08)],  # smooth sky
+              ("top_bottom", ">=", 20.0, 8.0), ("glare_smooth", ">=", 0.65, 0.08),  # smooth sky
+              ("top_blue", "<=", SKY_BLUE_MAX, 8.0)],                         # that is not a deep blue sky
     # tone-mapped footage where nothing clips (no pixel >= 235): a much brighter, featureless sky over a dark
     # foreground. Added after test_web3 CRS-21 (sun behind the tower, graded NASA drone video) was missed; fires on
     # none of the 1481 labelled normal frames.
-    "skyglow": [("top_bottom", ">=", 60.0, 10.0), ("glare_smooth", "<=", 0.1, 0.05), ("p1", "<=", 60.0, 10.0)],
+    # (normal-lit test set: a deep blue sky over dark trees matched too; the glowing sky toward the sun is not deep
+    # blue -- CRS-21: blue minus red about -18, front-lit pads +54)
+    "skyglow": [("top_bottom", ">=", 60.0, 10.0), ("glare_smooth", "<=", 0.1, 0.05), ("p1", "<=", 60.0, 10.0),
+                ("top_blue", "<=", SKY_BLUE_MAX, 8.0)],
     # open sky around the object (uniform, bright): only the object shows the light -- its unlit side faces the
     # camera when it is darker than the sky right around it (client question 2026-12-10: blue sky + body)
+    # (normal-lit test set: a front-lit body can be darker than the sky too -- dark paint, a sooty booster, a small
+    # rocket in haze -- so a merely darker body must also be cooler than the sky and large enough to measure; a body
+    # far darker than the sky is a silhouette whatever its colour)
     "subject": [("obj_rel", "<=", 0.85, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
-                ("lit_frac", "<=", 0.12, 0.04)],                              # and no lit side brighter than the sky
+                ("lit_frac", "<=", 0.12, 0.04),                               # and no lit side brighter than the sky
+                ("obj_warm", "<=", 10.0, 5.0), ("obj_npx", ">=", 30.0, 7.5)],
+    "subject_dark": [("obj_rel", "<=", 0.55, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
+                     ("lit_frac", "<=", 0.12, 0.04), ("obj_npx", ">=", 30.0, 7.5)],
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
     "night": [("mean", "<=", 105.0, 15.0), ("bg_blob_rel", ">=", 0.003, 0.002),  # dark frame, strong light in the
-              ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01)],         # background, object not lit up
+              ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01),         # background, object not lit up,
+              ("day_sky", "<=", 0.03, 0.01)],   # and no daylit blue sky (deep blue sky is dark in grey levels; a dark
+                                                # foreground framing a sunny view -- normal-lit test set)
     "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
-            "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光"}
+            "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光", "subject_dark": "机身背光",
+            "sun_glare": "太阳/强光源"}
 
 
 def cues(f):
