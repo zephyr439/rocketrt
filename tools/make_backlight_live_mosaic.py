@@ -77,11 +77,13 @@ def main():
     logf = open(out.with_suffix(".jsonl"), "w")
     sums = np.zeros(len(page))
     cnts = np.zeros(len(page))
+    qema = [None] * len(page)                  # smoothed quality per tile, only for the "director's pick" badge
     t_start = time.time()
     for k in range(n_out):
         t = k / FPS
         canvas = np.zeros((H, W, 3), np.uint8)
         texts, total_ms, n_judged = [], 0.0, 0
+        placed = []
         for i, ((title, _), rd) in enumerate(zip(page, readers)):
             im = rd.frame(t)
             if im is None:
@@ -99,7 +101,9 @@ def main():
             src, src_t = source_time(rd, t % rd.total)
             logf.write(json.dumps({"k": k, "video": title, "src": src, "src_t": round(src_t, 3),
                                    "box": [round(float(v), 1) for v in sb[0].box] if sb else None,
-                                   "score": round(res.score, 3), "level": res.level, "ms": round(ms, 3)},
+                                   "score": round(res.score, 3), "conf": round(res.conf, 3), "level": res.level,
+                                   "quality": None if res.quality is None else round(res.quality, 3), "issue": res.issue,
+                                   "ms": round(ms, 3)},
                                   ensure_ascii=False) + "\n")
             c0, r0 = (i % a.cols) * TW, HEAD + (i // a.cols) * (TH + BAR)
             s = TW / SHAPE[1]
@@ -115,22 +119,40 @@ def main():
             block[:TH] = tile
             canvas[r0:r0 + TH + BAR, c0:c0 + TW] = block
             typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
-            tm = f"判别 {ms:.1f} ms（均 {sums[i] / cnts[i]:.1f}）"
+            tm = f"{ms:.1f} ms（均 {sums[i] / cnts[i]:.1f}）"
+            if res.quality is not None:
+                qema[i] = res.quality if qema[i] is None else 0.8 * qema[i] + 0.2 * res.quality
+                qtxt = f"画质 {10 * res.quality:.1f}" + (f" {res.issue_zh}" if res.issue else "")
+            else:
+                qema[i] = None
+                qtxt = "画质 -"
+            bl_txt = f"{LEVEL_ZH[lv]} {res.score:.2f} {typ}"
+            placed.append((i, c0, r0))
             has = "有框" if sb else "无框"
             texts += [((c0 + 6, r0 + 3), title, f_title, (255, 255, 255)),
-                      ((c0 + 5, r0 + TH + 4), f"{LEVEL_ZH[lv]} {res.score:.2f} {typ}", f_stat, col[::-1]),
+                      ((c0 + 5, r0 + TH + 4), bl_txt, f_stat, col[::-1]),
+                      ((c0 + 12 + int(f_stat.getlength(bl_txt)), r0 + TH + 5), qtxt, f_small, (140, 255, 170)),
                       ((c0 + TW - 40 - int(f_small.getlength(tm)) - 10, r0 + TH + 6), tm, f_small, (150, 230, 255)),
                       ((c0 + TW - 38, r0 + TH + 6), has, f_small, (190, 190, 190) if sb else (120, 160, 255))]
+        qs = [(qema[i], i, c0, r0) for i, c0, r0 in placed if qema[i] is not None]
+        best = max(qs) if qs else None
+        if best:                                   # the shot the quality score would put on air
+            _, bi, c0, r0 = best
+            cv2.rectangle(canvas, (c0 + TW - 92, r0 + 2), (c0 + TW - 3, r0 + 22), (0, 200, 255), -1)
         pim = Image.fromarray(canvas[..., ::-1])
         d = ImageDraw.Draw(pim)
-        d.text((10, 4), f"逆光判别 · 原图 + 单帧检测的正矩形框（模拟客户 YOLO）· 原速，{len(page)} 路同时播放 · "
-                        "每路右下角是这一帧逆光判别的实测耗时", font=f_head, fill=(255, 230, 140))
+        d.text((10, 4), f"逆光程度 + 画质 · 原图 + 单帧检测的正矩形框（模拟客户 YOLO）· 原速，{len(page)} 路同时播放 · "
+                        "画质 = 目标可观测度 0–10（按 3 个 AI 评分员的盲评拟合）· 右下角是这一帧判别的实测耗时",
+               font=f_head, fill=(255, 230, 140))
+        if best:
+            d.text((best[2] + TW - 86, best[3] + 3), "画质最佳", font=f_small, fill=(0, 0, 0))
         x = 10
         for lv in range(4):
             d.rectangle([x, 31, x + 12, 43], fill=LEVEL_COL[lv][::-1])
             d.text((x + 16, 28), LEVEL_ZH[lv], font=f_small, fill=(230, 230, 230))
             x += 70
-        d.text((x + 10, 28), "无框 = 检测器这一帧没找到", font=f_small, fill=(200, 200, 200))
+        d.text((x + 10, 28), "逆光程度 ≥0.5 逆光，≥0.9 强逆光 · 无框 = 检测器这一帧没找到 · 橙色角标 = 画质最高的一路",
+               font=f_small, fill=(200, 200, 200))
         summ = (f"本帧 {n_judged} 路判别合计 {total_ms:.1f} ms · CPU 单线程，每路按 1080p 原图送入，"
                 "耗时不含目标检测")
         d.text((W - 10 - int(f_small.getlength(summ)), 28), summ, font=f_small, fill=(150, 230, 255))

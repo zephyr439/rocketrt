@@ -1,17 +1,26 @@
-"""Is the photographed object backlit?  Fast CPU judgement (about 3-4 ms per 1080p picture, one thread), any object
-(rocket today, aircraft etc. later), from the picture plus where the object is (a detection box from any detector).
+"""Is the photographed object backlit, and how well can it be seen?  Fast CPU judgement (about 3 ms per 1080p picture,
+one thread), any object (rocket today, aircraft etc. later), from the picture plus where the object is (a detection
+box from any detector).
 
-    from rocketrt.backlight import is_backlit, backlight_score
+    from rocketrt.backlight import is_backlit, backlight_score, analyze, rank_shots
     is_backlit(img_bgr, box)                 # -> bool;  box = (x0, y0, x1, y1) pixels, a list of boxes, or None
     is_backlit(img_bgr, yolo_xywhn, box_format="xywhn")      # YOLO normalised centre / size
-    backlight_score(img_bgr, box)            # -> 0..1 (>= 0.5 backlit); rank candidate cameras, lowest = best lit
+    backlight_score(img_bgr, box)            # -> 0..1 backlight degree (>= 0.5 backlit; 0.9+ strongly backlit)
+    r = analyze(img_bgr, targets_from_boxes(box))
+    r.quality, r.issue_zh                    # 0..1 how well the object's shape / detail can be seen, main problem
+    rank_shots([(img, box), ...])            # -> (scores, shot indices best first by quality)
 
-Use case: several cameras see the object at the same moment; the director prefers a shot where the object is NOT
-backlit. Operating point: recall first (a backlit shot judged normal is the costly mistake).
+Use case: several cameras see the object at the same moment; the director picks the shot where the object's shape and
+detail are seen best (client 2026-12-11) -- backlight is one cause of a poor shot and is reported on its own
+(is_backlit, recall first: a backlit shot judged normal is the costly mistake); quality covers it and the others
+(dim or hazy picture, a dark object, glare at the object, a tiny or blurred object). Both are fitted to / checked
+against 330 shots rated blind by three AI raters -- vision subagents, not people (outputs/backlight/ratings).
 
-How: everything is measured on a 480-px thumbnail. The object box (and light the object makes itself: a rocket's
-exhaust: clipped regions touching the box, small or streak-shaped -- never a compact sun blob) is masked out, so a white object or a bright
-plume is not mistaken for backlight. Then per-type rules (RULES), any one firing -> backlit:
+How: everything is measured on a 240-px thumbnail. The object box (and light the object makes itself: a rocket's
+exhaust: clipped regions touching the box, small or streak-shaped, or beyond its tail -- never a compact sun blob
+beside it) is masked out, so a white object or a bright plume is not mistaken for backlight; a dark picture lit by
+that flame is lit by the object itself (own_lit: never backlit -- no shot is backlit at ignition). Then per-type rules
+(RULES), any one firing -> backlit:
   sun    soft, low-contrast picture with a clipped light source in the background
   sky    a large part (>= 15 %) of the background clipped white (over-exposed sky the object stands in)
   haze   washed out: lifted black level and little colour (veiling glare)
@@ -21,7 +30,12 @@ plume is not mistaken for backlight. Then per-type rules (RULES), any one firing
   skyglow  the same when nothing clips (tone-mapped video): much brighter featureless sky over a dark foreground
   subject  open sky around the object and the object clearly darker than that sky (its unlit side faces the camera);
            needs the object box -- in a plain blue sky nothing else shows the light direction
-Each rule gives a score in [0, 1] (0.5 on its threshold); the backlight score is the largest.
+Each rule gives a score in [0, 1] (0.5 on its threshold); the largest is the confidence (conf, the yes/no). The
+backlight score shown is that confidence below 0.5 and the fitted severity above it (graded_score), so a sun right at
+the object reads ~0.95 and a body a little darker than a glowing sky ~0.55 instead of both 1.00.
+Quality: the object analysed at a fixed scale (_subject) -- its level against its background, its own tonal spread,
+the detail inside and the steepness of its outline, its size -- plus a few picture measures; a product of soft steps
+(QUALITY), one failure is enough to make a shot poor.
 Thresholds: chosen on the client set + test_web2 / test_web frames (coarse labels data/backlight_labels.json) so that
 each rule keeps >= 95 % of its own type while firing as rarely as possible on normal frames.
 
@@ -44,12 +58,15 @@ ATTACH_ELONG = 2.0
 # lift-off fireball / exhaust: a clipped region of any shape whose centre lies beyond the tail end of the object
 # (along its long axis), up to this many box areas, is the object's own light as well
 ATTACH_TAIL_MAX = 40.0
-ATTACH_TAIL_MIN_MEAN = 80.0     # ... in pictures at least this bright (mean grey level)
+# a picture darker than this (mean grey level) whose clipped light is that flame is lit by the object itself: what glows
+# around the object is lit by it too, so the silhouette / dark-scene rules do not apply (own_lit)
+ATTACH_TAIL_MIN_MEAN = 80.0
 _TOPHAT_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 # blue minus red of the picture's top third above which the sky is deep blue = the camera looks away from the sun
 # (glowing skies toward the sun are whitish or warm: blind labels median -21, front-lit normal videos +32 .. +54)
 SKY_BLUE_MAX = 20.0
 RAMP_SCALE = 2.0
+SUBJ_PX = 128.0          # the object is analysed with its long side at about this many pixels (quality measures)
 SMALL_OBJECT_PX = 24     # fast mode (width < THUMB_W): objects shorter than this at that width are analysed at full width         # rule ramps: half-width x this around each threshold (0.5 stays exactly on the threshold)
 
 
@@ -67,14 +84,22 @@ def level_of(score):
 
 @dataclass
 class Backlight:
-    score: float                 # 0..1, max over the rules
+    score: float                 # 0..1 backlight degree (逆光程度): >= 0.5 backlit; above 0.5 graded by severity
     cue: str                     # strongest rule
     cues: dict = field(default_factory=dict)
     feats: dict = field(default_factory=dict)
+    conf: float = 0.0            # confidence of the strongest rule (the yes/no: >= 0.5)
+    quality: float = None        # 0..1 how well the object's shape and detail can be seen (None without a box)
+    issue: str = None            # main reason of a poor shot (ISSUES_ZH key), None when quality >= 0.6
+    qfactors: dict = field(default_factory=dict)
 
     @property
     def backlit(self):
         return self.score >= 0.5
+
+    @property
+    def issue_zh(self):
+        return ISSUES_ZH.get(self.issue, "") if self.issue else ""
 
     @property
     def level(self):
@@ -142,15 +167,22 @@ def _ramp(x, lo, hi):
     return 0.0 if v <= 0.0 else (1.0 if v >= 1.0 else float(v))
 
 
-def _thumb(img, width=None):
+def _pyramid(img, width=None):
+    """[full, 1/2, 1/4, ...] exact halvings down to < 2x width, and the analysis thumbnail (width wide)."""
     width = width or THUMB_W
+    levels = [img]
     h, w = img.shape[:2]
     while w >= 2 * width:                # exact halving: bilinear at 1/2 is a 2x2 box average, ~10x cheaper than AREA
         img = cv2.resize(img, (w // 2, h // 2), interpolation=cv2.INTER_LINEAR)
+        levels.append(img)
         h, w = img.shape[:2]
     if w == width:
-        return img
-    return cv2.resize(img, (width, max(8, round(h * width / w))), interpolation=cv2.INTER_AREA)
+        return levels, img
+    return levels, cv2.resize(img, (width, max(8, round(h * width / w))), interpolation=cv2.INTER_AREA)
+
+
+def _thumb(img, width=None):
+    return _pyramid(img, width)[1]
 
 
 def _cc(mask):
@@ -172,6 +204,75 @@ def _pct(hist_cum, n, q):
     return float(np.searchsorted(hist_cum, q * n))
 
 
+def _subject(levels, box):
+    """The object itself, analysed at a fixed scale (its long side ~ SUBJ_PX pixels, from the pyramid level just above
+    that): its level against the background around it, the detail inside it, the sharpness of its outline, its size.
+    Background = the box surroundings (0.6 object lengths) without clipped light and its glow; object = pixels in the
+    box that differ in colour from that background."""
+    full = levels[0]
+    H0, W0 = full.shape[:2]
+    x0, y0, x1, y1 = (float(v) for v in box)
+    L = max(4.0, x1 - x0, y1 - y0)
+    s = min(1.0, SUBJ_PX / L)
+    k = 0
+    while k + 1 < len(levels) and levels[k + 1].shape[1] / W0 >= s:
+        k += 1
+    src = levels[k]
+    ls = src.shape[1] / W0
+    m = 0.6 * L
+    X0, Y0 = int(max(0, (x0 - m) * ls)), int(max(0, (y0 - m) * ls))
+    X1, Y1 = int(min(src.shape[1], (x1 + m) * ls + 1)), int(min(src.shape[0], (y1 + m) * ls + 1))
+    cw = src[Y0:Y1, X0:X1]
+    f = {"q_len": L / W0, "q_width": min(x1 - x0, y1 - y0) * 1920.0 / W0}
+    if cw.shape[0] < 4 or cw.shape[1] < 4:
+        return f
+    r = s / ls
+    if r < 0.999:
+        cw = cv2.resize(cw, (max(4, round(cw.shape[1] * r)), max(4, round(cw.shape[0] * r))), interpolation=cv2.INTER_AREA)
+    H, W = cw.shape[:2]
+    sx, sy = W / max(1, X1 - X0), H / max(1, Y1 - Y0)
+    bx0, by0 = max(0, int((x0 * ls - X0) * sx)), max(0, int((y0 * ls - Y0) * sy))
+    bx1, by1 = min(W, int(np.ceil((x1 * ls - X0) * sx))), min(H, int(np.ceil((y1 * ls - Y0) * sy)))
+    if bx1 - bx0 < 1 or by1 - by0 < 1:
+        return f
+    inb = np.zeros((H, W), np.uint8)
+    inb[by0:by1, bx0:bx1] = 1
+    kk = max(3, int(0.06 * max(by1 - by0, bx1 - bx0)) | 1)
+    near = cv2.dilate(inb, np.ones((kk, kk), np.uint8))
+    Y = cv2.cvtColor(cw, cv2.COLOR_BGR2GRAY)
+    light = cv2.dilate((Y >= 235).view(np.uint8), np.ones((5, 5), np.uint8))
+    ring = (near == 0) & (light == 0)
+    if np.count_nonzero(ring) < 20:
+        ring = near == 0
+    if np.count_nonzero(ring) < 10:
+        return f
+    idx = np.flatnonzero(ring)
+    idx = idx[:: max(1, len(idx) // 3000)]                         # a sample of the background is enough
+    cw2 = cw.reshape(-1, 3)
+    bgc = np.array([_q(cw2[idx, c], 0.5) for c in range(3)], np.float32)
+    Yb = _q(Y.ravel()[idx], 0.5)
+    Yf = Y.astype(np.float32)
+    mag = cv2.magnitude(cv2.Sobel(Yf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(Yf, cv2.CV_32F, 0, 1, ksize=3))
+    f["q_ring_grad"] = float(mag.ravel()[idx].mean())               # texture / contrast of the surroundings
+    # object pixels: in the box, colour unlike the background, not clipped light (only the box is searched)
+    dd = cw[by0:by1, bx0:bx1].astype(np.float32) - bgc
+    o = ((dd * dd).sum(axis=2) > 625.0) & (light[by0:by1, bx0:bx1] == 0)
+    if np.count_nonzero(o) >= 6:
+        yb_, mb_ = Yf[by0:by1, bx0:bx1], mag[by0:by1, bx0:bx1]
+        yo = yb_[o]
+        med = _q(yo, 0.5)
+        f["q_abs"] = med / 255.0                                   # level of the object (dark = murky)
+        f["q_rel"] = med / max(Yb, 8.0)                            # against its background (< 1 = darker)
+        f["q_rms"] = float(yo.std()) / max(float(yo.mean()), 10.0)  # its own tonal spread (washed out = flat)
+        # inside the outline (outside the box counts as background: pad with zeros before eroding)
+        oi = cv2.erode(o.view(np.uint8), np.ones((3, 3), np.uint8), borderType=cv2.BORDER_CONSTANT, borderValue=0) > 0
+        f["q_tex"] = float(mb_[oi].mean()) if np.count_nonzero(oi) >= 4 else 0.0   # detail inside the outline
+        edge = o & ~oi
+        if edge.any():                                             # outline steepness for its step: blur / softness
+            f["q_sharp"] = _q(mb_[edge], 0.9) / max(abs(med - Yb), 8.0)
+    return f
+
+
 def measure(img_bgr, targets=None, attached="auto", width=None):
     """All features the rules use (plus a few object-centred ones for inspection). targets: Target list, Det list
     or None. attached="auto": with plain boxes (no "attached" region given), clipped regions touching the object box
@@ -180,7 +281,7 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
         targets = targets_from_dets(targets)
     targets = targets or []
     h0, w0 = img_bgr.shape[:2]
-    small = _thumb(img_bgr, width)
+    levels, small = _pyramid(img_bgr, width)
     H, W = small.shape[:2]
     sc = W / w0
     g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
@@ -236,6 +337,7 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
         k = max(3, int(0.01 * W) | 1)
         obj = cv2.dilate(obj, np.ones((k, k), np.uint8))
     f["has_obj"] = float(bool(objs))
+    f["own_tail"] = 0.0
     f["has_attached"] = float(any(t.kind == "attached" for t in targets))
     cc_bg = None                       # clipped background components, if the attach step already labelled them
     if attached == "auto" and objs and not f["has_attached"]:
@@ -267,16 +369,20 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
                 else:
                     u = None
                 axes.append((c, u, max(bw, bh) / 2, max(2.0, min(bw, bh) / 2), max(1.0, bw * bh)))
+            own_tail = 0
             for l in touch[touch > 0]:
                 a = st0[l, cv2.CC_STAT_AREA]
                 tail_side = False
                 for c, u, hl, hw, ab in axes:
-                    # daylight only: at night the exhaust is the only light and does silhouette the body
-                    if u is None or a > ATTACH_TAIL_MAX * ab or f["mean"] < ATTACH_TAIL_MIN_MEAN:
+                    # day and night: the object's own flame is never backlight (client 2026-12-11: no shot is backlit
+                    # at ignition; earlier this was daylight-only)
+                    if u is None or a > ATTACH_TAIL_MAX * ab:
                         continue
                     d = cen0[l] - c
                     along, across = float(d @ u), abs(float(d[0] * u[1] - d[1] * u[0]))
                     tail_side |= along >= 0.8 * hl and across <= max(3.0 * hw, 0.6 * hl)
+                if tail_side:
+                    own_tail += a
                 if a <= amax or a < 3 or tail_side:    # a speck next to the object, or its exhaust / fireball
                     keep.append(l)
                 elif a <= amax_streak:
@@ -290,6 +396,7 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
                     if hi >= ATTACH_ELONG ** 2 * max(lo, 1e-6):
                         keep.append(l)
             touch = np.array(keep, np.int32)
+            f["own_tail"] = own_tail / n
             cc_bg = (n0, lab0, st0, cen0, touch)
             if len(touch):
                 lut = np.zeros(n0, np.uint8)
@@ -412,9 +519,14 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
             if mb.any():
                 sep = _q(np.sqrt(d2[mb]), 0.70) / 80.0
                 f["clarity"] = float(np.sqrt(min(1.0, sep) * min(1.0, L / (0.05 * W))))
+    if objs:
+        f.update(_subject(levels, max(objs, key=lambda t: t.score).box))
     # a clearly lit object (much brighter than the bright part of its surround): front light, even in a dark
     # picture (a pad under floodlights at night)
     f["subj_lit"] = float(f.get("obj_rel", np.nan) >= 1.6)
+    # a dark picture whose light is the object's own exhaust / fireball (clipped, beyond its tail): what glows around
+    # the object is lit by that, not by the sky
+    f["own_lit"] = float(f["own_tail"] > 0 and f["mean"] < ATTACH_TAIL_MIN_MEAN)
     return f
 
 
@@ -443,14 +555,17 @@ RULES = {
     # far darker than the sky is a silhouette whatever its colour)
     "subject": [("obj_rel", "<=", 0.85, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
                 ("lit_frac", "<=", 0.12, 0.04),                               # and no lit side brighter than the sky
-                ("obj_warm", "<=", 10.0, 5.0), ("obj_npx", ">=", 30.0, 7.5)],
+                ("obj_warm", "<=", 10.0, 5.0), ("obj_npx", ">=", 30.0, 7.5),
+                ("own_lit", "<=", 0.5, 0.01)],                                # not lit by its own flame (night)
     "subject_dark": [("obj_rel", "<=", 0.55, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
-                     ("lit_frac", "<=", 0.12, 0.04), ("obj_npx", ">=", 30.0, 7.5)],
+                     ("lit_frac", "<=", 0.12, 0.04), ("obj_npx", ">=", 30.0, 7.5),
+                     ("own_lit", "<=", 0.5, 0.01)],
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
     "night": [("mean", "<=", 105.0, 15.0), ("bg_blob_rel", ">=", 0.003, 0.002),  # dark frame, strong light in the
               ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01),         # background, object not lit up,
-              ("day_sky", "<=", 0.03, 0.01)],   # and no daylit blue sky (deep blue sky is dark in grey levels; a dark
+              ("day_sky", "<=", 0.03, 0.01),    # no daylit blue sky (deep blue sky is dark in grey levels; a dark
                                                 # foreground framing a sunny view -- normal-lit test set)
+              ("own_lit", "<=", 0.5, 0.01)],    # and the light is not the object's own flame (night lift-off)
     "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
@@ -474,6 +589,82 @@ def cues(f):
     return c
 
 
+# ---- subject quality: how well the object's shape and detail can be seen (what a director picks a camera by).
+# Client 2026-12-11: backlight is one cause of a poor shot (reported on its own), but the real criterion is the
+# clarity and observable detail of the target; a dark target in a dim scene is poor too, and the target should stand
+# out brighter than its surroundings. Fitted on 330 shots rated blind by three AI raters -- independent vision
+# subagents, not people (0-10, mean; rater against the other two: Spearman 0.95), outputs/backlight/ratings; the only
+# link to human judgement so far is that they matched the client on the client's three channels. Each factor is a soft
+# step (logistic) on one measurement; the quality is their product -- one failure is enough to make a shot poor.
+# Held out by whole video (leave-one-video-out): Spearman 0.80 against the raters, 87 % of cross-scene pairs in the
+# raters' order (95 % when the raters differ by 3 points or more).
+def _sun_at(f):
+    """0..1: a compact clipped light of real size (not a clipped sky) within ~1 object length of the object."""
+    bs = f.get("bg_sat", 0.0)
+    rd = f.get("bg_blob_round", np.nan)
+    sd = f.get("src_dist", np.nan)
+    return (_ramp(bs, 0.002, 0.008) * (1.0 - _ramp(bs, 0.1, 0.2)) * _ramp(0.0 if rd != rd else rd, 0.15, 0.3)
+            * (1.0 - _ramp(9.0 if sd != sd else sd, 0.75, 1.0)))
+
+
+def _nz(x, d):
+    return d if x is None or x != x else x
+
+
+#   name: (measurement -> model input, mean, sd, slope a, centre c)   factor = 1 / (1 + exp(-a * ((x - mean) / sd - c)))
+QUALITY = {
+    "len":       (lambda f: np.log(f["q_len"]), -1.9223, 0.8827, 0.9696, -1.9445),
+    "width":     (lambda f: np.log(max(f["q_width"], 1.0)), 4.1488, 0.8897, 0.1453, 4.1894),
+    "contrast":  (lambda f: np.log(max(f["contrast"], 0.1)), 2.7297, 1.0139, 0.0717, -20.9162),
+    "sun_at":    (lambda f: -_sun_at(f), -0.0626, 0.2335, 1.2995, -3.7660),
+    "abs":       (lambda f: _nz(f.get("q_abs"), 0.3), 0.4809, 0.1671, 0.2683, -5.3347),
+    "sharp":     (lambda f: np.log(max(_nz(f.get("q_sharp"), 3.0), 0.3)), 1.7767, 0.6519, 1.2965, -2.1352),
+    "tex":       (lambda f: np.log1p(_nz(f.get("q_tex"), 0.0)), 3.9758, 0.8248, 0.2223, 6.8354),
+    "top_blue":  (lambda f: float(np.clip(f["top_blue"], -40.0, 60.0)), 15.8103, 29.5315, 0.5328, -2.0449),
+    "rel":       (lambda f: float(np.clip(_nz(f.get("q_rel"), 1.0), 0.0, 2.0)), 1.0520, 0.4594, 0.4060, -18.9614),
+    "ring_grad": (lambda f: np.log1p(_nz(f.get("q_ring_grad"), 0.0)), 2.5075, 1.1184, 0.0800, -17.4196),
+    "rms":       (lambda f: np.log(max(_nz(f.get("q_rms"), 0.02), 0.01)), -1.4817, 0.7554, -3.1456, 1.6381),
+}
+QUALITY_SCALE = 26.7448
+# log factor of a typical good shot (raters >= 7): the factor furthest below it is the main reason of a poor shot
+QUALITY_REF = {"len": -0.063, "width": -0.983, "contrast": -0.191, "sun_at": -0.005, "abs": -0.21, "sharp": -0.043,
+               "tex": -1.604, "top_blue": -0.223, "rel": 0.0, "ring_grad": -0.205, "rms": -0.028}
+ISSUES_ZH = {"len": "目标太小", "width": "目标太细/太远", "contrast": "画面发灰", "sun_at": "强光紧挨目标",
+             "abs": "目标偏暗", "sharp": "轮廓发虚", "tex": "看不清细节", "top_blue": "朝着亮天空",
+             "rel": "目标比背景暗", "ring_grad": "周围发灰", "rms": "目标明暗不均"}
+
+
+def quality_of(f):
+    """(quality 0..1 or None without an object, main issue key or None, per-factor log values)."""
+    if "q_len" not in f:
+        return None, None, {}
+    lg = {}
+    for k, (fx, mu, sd, a, c) in QUALITY.items():
+        z = float(np.clip(a * ((fx(f) - mu) / sd - c), -30.0, 30.0))
+        lg[k] = -float(np.log1p(np.exp(-z)))                     # log of the logistic factor
+    q = float(np.clip(QUALITY_SCALE * np.exp(sum(lg.values())), 0.0, 1.0))
+    issue = min(lg, key=lambda k: lg[k] - QUALITY_REF[k]) if q < 0.6 else None
+    return q, issue, lg
+
+
+# ---- graded backlight (client 2026-12-11: two channels both showed 1.00, the one with the sun right at the rocket
+# should read much worse). The yes/no stays the rules' (score >= 0.5, recall first); above 0.5 the number is the
+# severity the raters gave, fitted on the same blind ratings (0 none .. 3 severe, mean of the three AI raters):
+#   severity = 0.83 + 0.97 x rule confidence + 1.12 x sun at the object - 0.139 x quality (0..10)
+# mapped linearly so that rated 'slight' (1) -> 0.5 and 2.5 -> 0.9 (strongly backlit), capped at 1.0.
+SEVERITY = {"mu": (0.5524, 0.0626, 4.6392), "sd": (0.3891, 0.2335, 1.8632), "w": (0.3791, 0.2626, -0.2583),
+            "b": 0.7957, "lo": 1.0, "hi": 2.5}
+
+
+def graded_score(conf, f, quality):
+    """Backlight score shown to the user: the rules' confidence below 0.5, the fitted severity above."""
+    if conf < 0.5:
+        return float(conf)
+    x = (conf, _sun_at(f), 10.0 * quality if quality is not None else SEVERITY["mu"][2])
+    sev = SEVERITY["b"] + sum(w * (v - m) / s for v, m, s, w in zip(x, SEVERITY["mu"], SEVERITY["sd"], SEVERITY["w"]))
+    return float(0.5 + 0.4 * min(1.25, max(0.0, (sev - SEVERITY["lo"]) / (SEVERITY["hi"] - SEVERITY["lo"]))))
+
+
 def analyze(img_bgr, targets=None, attached="auto", width=None):
     """Full result (score, strongest rule, all rule scores, features). targets: Target list (see targets_from_boxes),
     rocketrt.detector detections, or None (whole picture = background: a white object or exhaust may then look like
@@ -492,11 +683,14 @@ def analyze(img_bgr, targets=None, attached="auto", width=None):
     f = measure(img_bgr, targets, attached, width)
     c = cues(f)
     k = max(c, key=c.get)
-    return Backlight(score=float(c[k]), cue=k, cues=c, feats=f)
+    q, issue, lg = quality_of(f)
+    return Backlight(score=graded_score(c[k], f, q), cue=k, cues=c, feats=f, conf=float(c[k]), quality=q, issue=issue,
+                     qfactors=lg)
 
 
 def backlight_score(img_bgr, boxes=None, box_format="xyxy", width=None):
-    """0..1, >= 0.5 = backlit. boxes: the object's detection box(es) or None."""
+    """0..1 backlight degree: >= 0.5 = backlit, graded by severity above (0.9+ strongly backlit).
+    boxes: the object's detection box(es) or None."""
     return analyze(img_bgr, targets_from_boxes(boxes, img_bgr.shape, box_format), width=width).score
 
 
@@ -522,27 +716,32 @@ class ChannelJudge:
         spread over the `every` frames and the CPU load stays even (the first call always judges)."""
         self.every, self.alpha, self.thr, self.width, self.box_format = every, alpha, thr, width, box_format
         self.n, self.ema, self.last = offset % every, None, None
+        self.quality = None              # smoothed subject quality (0..1), None while the object has no box
 
     def update(self, img_bgr, boxes=None):
-        """(backlit, smoothed score, last full Backlight result); judges only every `every`-th call."""
+        """(backlit, smoothed score, last full Backlight result); judges only every `every`-th call.
+        The smoothed subject quality is in .quality."""
         if self.last is None or self.n % self.every == 0:
             r = analyze(img_bgr, targets_from_boxes(boxes, img_bgr.shape, self.box_format), width=self.width)
             self.ema = r.score if self.ema is None else (1 - self.alpha) * self.ema + self.alpha * r.score
+            if r.quality is None:
+                self.quality = None
+            else:
+                self.quality = r.quality if self.quality is None else (1 - self.alpha) * self.quality + self.alpha * r.quality
             self.last = r
         self.n += 1
         return self.ema >= self.thr, self.ema, self.last
 
 
-def rank_shots(shots, box_format="xyxy", width=None):
+def rank_shots(shots, box_format="xyxy", width=None, results=False):
     """Director helper: shots = [(img_bgr, boxes), ...] from the candidate cameras at one moment.
-    Returns (scores, order): the backlight score of every shot, and the shot indices from best to worst: lowest
-    backlight level first (level_of), within a level the clearer object first (pick order[0]; any shot with score
-    < 0.5 is judged not backlit)."""
+    Returns (scores, order): the backlight score of every shot, and the shot indices from best to worst by subject
+    quality (how well the object's shape and detail can be seen -- backlight, a dim or hazy picture, glare, a tiny or
+    blurred object all lower it); shots without an object box come last. results=True: (scores, order, [Backlight])."""
     res = [analyze(im, targets_from_boxes(b, im.shape, box_format), width=width) for im, b in shots]
     scores = [r.score for r in res]
-    # least backlit level first; within a level the clearer object first; then the lower score
-    order = sorted(range(len(res)), key=lambda i: (res[i].level, -(res[i].clarity or 0.0), res[i].score))
-    return scores, order
+    order = sorted(range(len(res)), key=lambda i: (res[i].quality is None, -(res[i].quality or 0.0), res[i].score))
+    return (scores, order, res) if results else (scores, order)
 
 
 if __name__ == "__main__":       # python -m rocketrt.backlight picture.jpg [x0 y0 x1 y1]
@@ -556,4 +755,5 @@ if __name__ == "__main__":       # python -m rocketrt.backlight picture.jpg [x0 
     r = analyze(im, t)
     ms = (time.perf_counter() - t0) * 1e3
     print(f"backlit={r.backlit}  score={r.score:.3f}  type={r.cue if r.backlit else '-'} "
-          f"{TYPES_ZH.get(r.cue, '') if r.backlit else ''}  ({ms:.1f} ms)")
+          f"{TYPES_ZH.get(r.cue, '') if r.backlit else ''}  quality={'-' if r.quality is None else f'{10 * r.quality:.1f}/10'}"
+          f" {r.issue_zh}  ({ms:.1f} ms)")
