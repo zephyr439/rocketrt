@@ -130,7 +130,8 @@ def targets_from_boxes(boxes, shape=None, fmt="xyxy", scores=None):
 
 
 def _ramp(x, lo, hi):
-    return float(np.clip((x - lo) / (hi - lo), 0.0, 1.0))
+    v = (x - lo) / (hi - lo)
+    return 0.0 if v <= 0.0 else (1.0 if v >= 1.0 else float(v))
 
 
 def _thumb(img, width=None):
@@ -147,6 +148,16 @@ def _thumb(img, width=None):
 def _cc(mask):
     # BBDT: same components as the default, ~3x faster here
     return cv2.connectedComponentsWithStatsWithAlgorithm(mask, 8, cv2.CV_32S, cv2.CCL_BBDT)
+
+
+def _q(x, q):
+    """Same value as np.percentile(x, 100 * q) (linear interpolation), via partition: much less overhead."""
+    x = np.asarray(x, np.float64).ravel()
+    i = q * (x.size - 1)
+    lo = int(i)
+    hi = min(lo + 1, x.size - 1)
+    p = np.partition(x, (lo, hi))
+    return float(p[lo] + (p[hi] - p[lo]) * (i - lo))
 
 
 def _pct(hist_cum, n, q):
@@ -166,10 +177,10 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     sc = W / w0
     g = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
     gf = g.astype(np.float32)
-    cum = np.cumsum(np.bincount(g.ravel(), minlength=256))
+    cum = np.cumsum(cv2.calcHist([g], [0], None, [256], [0, 256]).ravel())
     n = g.size
     f = {"p1": _pct(cum, n, 0.01), "p5": _pct(cum, n, 0.05), "p50": _pct(cum, n, 0.50), "p75": _pct(cum, n, 0.75),
-         "p95": _pct(cum, n, 0.95), "p999": _pct(cum, n, 0.999), "mean": float(gf.mean())}
+         "p95": _pct(cum, n, 0.95), "p999": _pct(cum, n, 0.999), "mean": cv2.mean(g)[0]}
     f["peak_ratio"] = f["p999"] / max(f["p50"], 1.0)          # brightest light against the typical level
     hsv = cv2.cvtColor(small, cv2.COLOR_BGR2HSV)
     f["colour"] = float(cv2.mean(hsv)[1])                                       # mean saturation (0..255)
@@ -180,14 +191,15 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     tiny = cv2.resize(gf, (max(4, W // 8), max(4, H // 8)), interpolation=cv2.INTER_AREA)
     tb = cv2.GaussianBlur(tiny, (0, 0), sigmaX=W / 96)
     bl = cv2.resize(tb, (W, H), interpolation=cv2.INTER_LINEAR)
-    f["glare_smooth"] = float(mag[bl >= np.percentile(tb, 90) - 1e-3].mean() / (f["contrast"] + 1e-6))
-    f["bright"] = float((g > max(180.0, f["p75"])).mean())
-    f["top_bottom"] = float(gf[: H // 3].mean() - gf[2 * H // 3:].mean())
+    gm = (bl >= np.percentile(tb, 90) - 1e-3).view(np.uint8)
+    f["glare_smooth"] = cv2.mean(mag, mask=gm)[0] / (f["contrast"] + 1e-6)
+    f["bright"] = np.count_nonzero(g > max(180.0, f["p75"])) / n
+    f["top_bottom"] = cv2.mean(g[: H // 3])[0] - cv2.mean(g[2 * H // 3:])[0]
     kt = 7 if W == 480 else max(3, int(round(7 * W / 480.0)) | 1)      # speck size scales with the analysis width
     th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, _TOPHAT_K if kt == 7 else
                           cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
     spk = ((th > 40) & (g >= max(f["p95"], 160))).astype(np.uint8)
-    n2, _, st2, _ = _cc(spk)
+    n2, _, st2, _ = _cc(spk) if spk.any() else (0, None, None, None)
     amax_spk = 12.0 * (W / 480.0) ** 2
     # specks per 10 000 pixels of the 480-px picture
     f["glint"] = float((st2[1:, cv2.CC_STAT_AREA] <= max(2.0, amax_spk)).sum() / (n * (480.0 / W) ** 2) * 1e4) if n2 > 1 else 0.0
@@ -247,10 +259,10 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
                 obj |= lut[lab0]
                 f["has_attached"] = 1.0
     bg = obj == 0
-    gb = g[bg] if bg.any() else g.ravel()
-    f["bg_sat"] = float((gb >= 235).mean())
-    sat = ((g >= 245) & bg).astype(np.uint8)
-    n3, _, st3, cen3 = _cc(sat)
+    nbg = np.count_nonzero(bg)
+    f["bg_sat"] = (np.count_nonzero((g >= 235) & bg) / nbg) if nbg else np.count_nonzero(g >= 235) / n
+    sat = ((g >= 245) & bg).view(np.uint8)
+    n3, _, st3, cen3 = _cc(sat) if sat.any() else (0, None, None, None)
     f["bg_blob"] = float(st3[1:, cv2.CC_STAT_AREA].max() / n) if n3 > 1 else 0.0
     # the same against the picture's own white point: some video never reaches 235 (limited-range "TV" levels,
     # white ~ 215), so a light source in it is never "clipped" in absolute terms
@@ -260,8 +272,7 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     else:
         nl, _, stl, cenl = _cc(((g >= max(120.0, f["p999"] - 8)) & bg).astype(np.uint8))
         f["bg_blob_rel"] = float(stl[1:, cv2.CC_STAT_AREA].max() / n) if nl > 1 else 0.0
-    # object-centred (informative, not used by the rules yet): surround minus object brightness, clipped surround,
-    # distance of the largest clipped background blob in object sizes
+    # object-centred: distance of the largest light source in object sizes, the object against its sky, clarity
     f["silh"] = f["ring_sat"] = f["src_dist"] = np.nan
     f["sky_v"] = f["sky_std"] = f["sky_frac"] = f["obj_px"] = f["obj_rel"] = f["clarity"] = f["lit_frac"] = np.nan
     if objs:
@@ -273,9 +284,6 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
         bm = region(b)[Y0:Y1, X0:X1] > 0
         ring = bg[Y0:Y1, X0:X1]
         gw = g[Y0:Y1, X0:X1]
-        if bm.any() and ring.sum() > 10:
-            f["silh"] = float(np.median(gw[ring]) - np.median(gw[bm]))
-            f["ring_sat"] = float((gw[ring] >= 235).mean())
         if nl > 1:                                                   # largest light source (own white point)
             i = 1 + int(np.argmax(stl[1:, cv2.CC_STAT_AREA]))
             f["src_dist"] = float(np.hypot(cenl[i][0] - (x0 + x1) / 2, cenl[i][1] - (y0 + y1) / 2) / L)
@@ -291,11 +299,12 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
             idx = np.flatnonzero(sky)
             idx = idx[:: max(1, len(idx) // 4000)]                   # a sample is enough for the statistics
             sv = vw.ravel()[idx].astype(np.float32)
-            f["sky_v"] = float(np.percentile(sv, 75))
+            f["sky_v"] = _q(sv, 0.75)
             like = sv >= 0.85 * f["sky_v"]
             f["sky_frac"] = float(like.mean())
             f["sky_std"] = float(sv[like].std()) if like.any() else np.nan
-            sky_bgr = np.median(cw.reshape(-1, 3)[idx[like]].astype(np.float32), axis=0)
+            px = cw.reshape(-1, 3)[idx[like]].astype(np.float32)
+            sky_bgr = np.array([_q(px[:, c], 0.5) for c in range(3)], np.float32)
             bx0, by0 = int(max(0, x0)) - X0, int(max(0, y0)) - Y0        # only the box itself is searched
             bx1, by1 = int(min(W, x1 + 1)) - X0, int(min(H, y1 + 1)) - Y0
             cb, vb, mb = cw[by0:by1, bx0:bx1], vw[by0:by1, bx0:bx1], bm[by0:by1, bx0:bx1]
@@ -319,11 +328,11 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
                 litb = np.zeros(mb.shape, bool)
             f["lit_frac"] = float((litb & mb).sum() / max(1, mb.sum()))
             if o.sum() >= max(6, 0.03 * mb.sum()):
-                f["obj_rel"] = float(np.median(vb[o]) / max(f["sky_v"], 1.0))
+                f["obj_rel"] = _q(vb[o], 0.5) / max(f["sky_v"], 1.0)
             # clarity of the object: how different it is from the sky (colour distance of its most distinct third)
             # and how large it is (long side in thumbnail pixels; 24 px = 5 % of the picture width)
             if mb.any():
-                sep = float(np.percentile(np.sqrt(d2[mb]), 70)) / 80.0
+                sep = _q(np.sqrt(d2[mb]), 0.70) / 80.0
                 f["clarity"] = float(np.sqrt(min(1.0, sep) * min(1.0, L / (0.05 * W))))
     # a clearly lit object (much brighter than the bright part of its surround): front light, even in a dark
     # picture (a pad under floodlights at night)
