@@ -423,9 +423,11 @@ class ChannelJudge:
             backlit, score, result = judge.update(frame, boxes)
     """
 
-    def __init__(self, every=5, alpha=0.4, thr=0.5, width=None, box_format="xyxy"):
+    def __init__(self, every=5, alpha=0.4, thr=0.5, width=None, box_format="xyxy", offset=0):
+        """offset: with many channels in one process, give channel i offset=i so that their judged frames are
+        spread over the `every` frames and the CPU load stays even (the first call always judges)."""
         self.every, self.alpha, self.thr, self.width, self.box_format = every, alpha, thr, width, box_format
-        self.n, self.ema, self.last = 0, None, None
+        self.n, self.ema, self.last = offset % every, None, None
 
     def update(self, img_bgr, boxes=None):
         """(backlit, smoothed score, last full Backlight result); judges only every `every`-th call."""

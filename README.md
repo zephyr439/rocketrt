@@ -141,6 +141,7 @@ while True:
   - 光照是按秒变化的，25 fps 的视频每秒判 5 次已经足够。
   - CPU 开销是逐帧判的 1/5，结果也不会在 0.5 附近来回跳。
 - `result` 是最近一次的完整结果，含档位和清晰度。
+- 一个进程带多路时，第 i 路用 `ChannelJudge(every=5, offset=i)`，把各路真正判断的那一帧错开，CPU 负载就是均匀的，不会每 5 帧集中冒一次峰。
 
 已经有缩小的图（比如给 YOLO 用的那张）时，可以直接传进来，框的坐标换算到这张图上即可，速度更快，见 2.5.1 节。
 
@@ -153,7 +154,7 @@ while True:
 | `rank_shots([(img, boxes), ...], box_format="xyxy")` | `(scores, order)` | 多路画面从好到差排序：先比档位，再比清晰度，再比分数 |
 | `analyze(img, targets)` | `Backlight` 对象 | 完整结果，见下 |
 | `level_of(score)` | `(档位, 名称)` | 分数换算档位 |
-| `ChannelJudge(every=5, alpha=0.4, thr=0.5, width=None)` | `.update(img, boxes)` → `(backlit, 平滑后的分数, 最近一次完整结果)` | 每路视频一个：隔几帧判一次并平滑 |
+| `ChannelJudge(every=5, alpha=0.4, thr=0.5, width=None, offset=0)` | `.update(img, boxes)` → `(backlit, 平滑后的分数, 最近一次完整结果)` | 每路视频一个：隔几帧判一次并平滑 |
 
 上面的函数和 `ChannelJudge` 都可以指定 `width`（分析宽度）：默认 240，很小的目标自动改用 480；传 `width=480` 则一律全宽分析。
 
