@@ -4,11 +4,23 @@ verdict, and the MEASURED time of the backlight judgement of that very frame (ro
 1080p frame, one CPU thread, the detector not included). Only the rocket-on-screen spans are played
 (tools/find_rocket_segments.py); videos are ordered longest first, shorter ones loop. No tracker, so it is light.
 
+--sky: the client's use (2026-12-12: judged only once the rocket is in the sky): only the sky-only spans of
+tools/make_sky_segments.py are played (pad, lift-off and ground shots cut out), the box is the axis-aligned box of the
+rocket body held by our tracking system (rocketrt.run --log, outputs/backlight/tracklogs; stands in for the client's
+YOLO), and a frame without a held body is not judged. Backlit test videos first, then the normally lit ones.
+
 usage: make_backlight_live_mosaic.py --videos 0-15 --cols 4 --rows 4 --out wall_A.mp4
   --videos: indices into the longest-first list (printed at start), e.g. 0-15 or 16-25,27,28
   --rows:   pad the grid to this many rows (black), so walls of different sizes can be joined
-  per-frame records (box, level, score, judge ms) go next to the video as .jsonl"""
+  --sky:    sky-only demo (see above)
+  per-frame records (box, level, score, judge ms) go next to the video as .jsonl
+
+Timing: two passes. Pass 1 judges every tile frame under the conditions of the README speed numbers: the frames of a
+few output frames are decoded first, then judged back to back on one CPU thread, nothing else in between (no decoding,
+drawing or encoding running at the same time). Pass 2 decodes again and draws; it does not judge. So the time shown
+for a frame is the measured time of that very judgement, comparable with the README."""
 import argparse
+import collections
 import json
 import subprocess
 import sys
@@ -30,6 +42,75 @@ from rocketrt.backlight import TYPES_ZH, Target, analyze  # noqa: E402
 FFMPEG = str(Path(sys.executable).parent / "ffmpeg")
 FPS = 25
 TW, TH, BAR, HEAD = 480, 270, 26, 50
+Res = collections.namedtuple("Res", "score conf level cue quality issue issue_zh")
+
+
+_LOGS = {}
+
+
+def tracker_box(path, t, width):
+    """axis-aligned box (pixels of a frame `width` wide) of the rocket body our tracker held at time t of this file
+    (status LOCKED, body mode), or None"""
+    path = Path(path)
+    if path not in _LOGS:
+        log = ROOT / "outputs/backlight/tracklogs" / f"{path.parent.name}__{path.stem}.jsonl"
+        cap = cv2.VideoCapture(str(path))
+        fps, w = cap.get(cv2.CAP_PROP_FPS) or 25.0, cap.get(cv2.CAP_PROP_FRAME_WIDTH)
+        cap.release()
+        rows = {}
+        for r in map(json.loads, open(log)) if log.exists() else []:
+            if r.get("status") == "LOCKED" and r.get("mode") == "body" and r.get("obb"):
+                rows[r["i"]] = np.asarray(r["obb"], np.float32)
+        _LOGS[path] = (fps, w, rows)
+    fps, w, rows = _LOGS[path]
+    o = rows.get(int(t * fps + 1e-6))
+    if o is None:
+        return None
+    s = width / w
+    return [float(o[:, 0].min() * s), float(o[:, 1].min() * s), float(o[:, 0].max() * s), float(o[:, 1].max() * s)]
+
+
+def slim(res):
+    """the parts of a Backlight result the wall draws"""
+    return (res.score, res.conf, res.level, res.cue, res.quality, res.issue, res.issue_zh)
+
+
+def judge_pass(page, readers, n_out, boxes_of, chunk=8, warm=20):
+    """{(k, tile): (box, slim result or None, ms)} -- every tile frame judged back to back on preloaded frames
+    (the README speed-test condition), `chunk` output frames at a time"""
+    out, done = {}, 0
+    t_start = time.time()
+    for k0 in range(0, n_out, chunk):
+        batch = []
+        for k in range(k0, min(n_out, k0 + chunk)):
+            for i, rd in enumerate(readers):
+                im = rd.frame(k / FPS)
+                if im is None:
+                    continue
+                if im.shape[:2] != SHAPE:
+                    im = cv2.resize(im, SHAPE[::-1], interpolation=cv2.INTER_AREA)
+                batch.append((k, i, im, boxes_of(i, rd, k / FPS, im)))
+        if warm:                                  # first calls pay one-off set-up costs: not timed
+            for _, _, im, b in batch[:warm]:
+                analyze(im, [Target(box=b)] if b else [])
+            warm = 0
+        for k, i, im, b in batch:
+            if b is None and boxes_of.skip_without_box:
+                out[(k, i)] = (None, None, 0.0)
+                continue
+            tg = [Target(box=b)] if b else []
+            t0 = time.perf_counter()
+            res = analyze(im, tg)                 # the judgement, as the client would call it
+            ms = (time.perf_counter() - t0) * 1000
+            out[(k, i)] = (b, slim(res), ms)
+        done = min(n_out, k0 + chunk)
+        if done % 250 < chunk:
+            el = time.time() - t_start
+            print(f"  judged {done}/{n_out} frames, about {el / done * (n_out - done) / 60:.0f} min left", flush=True)
+    ms = np.array([v[2] for v in out.values() if v[1] is not None])
+    print(f"judge pass: {len(ms)} judgements, median {np.median(ms):.2f} ms, mean {ms.mean():.2f}, "
+          f"p95 {np.percentile(ms, 95):.2f}", flush=True)
+    return out
 
 
 def parse_idx(s):
@@ -48,14 +129,19 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--min-seconds", type=float, default=8.0)
     ap.add_argument("--max-seconds", type=float, default=0, help="cut short (testing)")
-    ap.add_argument("--segments", default=str(ROOT / "outputs/backlight/rocket_segments.json"))
+    ap.add_argument("--segments", default="")
+    ap.add_argument("--sky", action="store_true")
     a = ap.parse_args()
+    if not a.segments:
+        a.segments = str(ROOT / "outputs/backlight" / ("sky_segments.json" if a.sky else "rocket_segments.json"))
     cv2.setNumThreads(1)                   # same condition as the speed numbers in the README (one CPU thread)
     from rocketrt.targets import OurRocketTargets
 
     segs = json.loads(Path(a.segments).read_text())
-    vids = [(title, [(ROOT / f, t0, t1) for f, t0, t1 in segs[title]]) for title, _ in ALL if segs.get(title)]
-    vids = sorted(vids, key=lambda v: -TileReader(v[1]).total)
+    normal = set(segs.get("_normal", []))
+    titles = [t for t, _ in ALL] + [t for t in segs if not t.startswith("_") and t not in dict(ALL)]
+    vids = [(title, [(ROOT / f, t0, t1) for f, t0, t1 in segs[title]]) for title in titles if segs.get(title)]
+    vids = sorted(vids, key=lambda v: (v[0] in normal, -TileReader(v[1]).total))    # backlit first, longest first
     page = [vids[i] for i in parse_idx(a.videos)]
     print("videos:", ", ".join(t for t, _ in page), flush=True)
     readers = [TileReader(sg) for _, sg in page]
@@ -68,7 +154,17 @@ def main():
     n_out = int(dur * FPS)
     font = next(str(f) for f in FONTS if f.exists())
     f_head, f_title, f_stat, f_small = (ImageFont.truetype(font, s) for s in (19, 14, 15, 14))
-    single = OurRocketTargets()
+    single = None if a.sky else OurRocketTargets()
+
+    def boxes_of(i, rd, t, im):
+        if a.sky:
+            src, src_t = source_time(rd, t % rd.total)
+            return tracker_box(ROOT / src, src_t, im.shape[1])
+        sb = [x for x in single(im) if x.kind != "attached"][:1]
+        return list(sb[0].box) if sb else None
+    boxes_of.skip_without_box = a.sky
+    judged = judge_pass(page, readers, n_out, boxes_of)
+    readers = [TileReader(sg) for _, sg in page]           # fresh readers for the drawing pass
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     enc = subprocess.Popen([FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
@@ -90,20 +186,22 @@ def main():
                 continue
             if im.shape[:2] != SHAPE:
                 im = cv2.resize(im, SHAPE[::-1], interpolation=cv2.INTER_AREA)
-            sb = [x for x in single(im) if x.kind != "attached"][:1]
-            t0 = time.perf_counter()
-            res = analyze(im, [Target(box=x.box) for x in sb])            # the judgement, as the client would call it
-            ms = (time.perf_counter() - t0) * 1000
-            sums[i] += ms
-            cnts[i] += 1
-            total_ms += ms
-            n_judged += 1
             src, src_t = source_time(rd, t % rd.total)
+            if (k, i) not in judged:
+                continue
+            b, r, ms = judged[(k, i)]                 # judged and timed in pass 1
+            sb = [Target(box=b)] if b else []
+            res = Res(*r) if r else None
+            if res:
+                sums[i] += ms
+                cnts[i] += 1
+                total_ms += ms
+                n_judged += 1
             logf.write(json.dumps({"k": k, "video": title, "src": src, "src_t": round(src_t, 3),
                                    "box": [round(float(v), 1) for v in sb[0].box] if sb else None,
-                                   "score": round(res.score, 3), "conf": round(res.conf, 3), "level": res.level,
-                                   "quality": None if res.quality is None else round(res.quality, 3), "issue": res.issue,
-                                   "ms": round(ms, 3)},
+                                   **({"score": round(res.score, 3), "conf": round(res.conf, 3), "level": res.level,
+                                       "quality": None if res.quality is None else round(res.quality, 3),
+                                       "issue": res.issue, "ms": round(ms, 3)} if res else {})},
                                   ensure_ascii=False) + "\n")
             c0, r0 = (i % a.cols) * TW, HEAD + (i // a.cols) * (TH + BAR)
             s = TW / SHAPE[1]
@@ -111,13 +209,20 @@ def main():
             if sb:
                 x0, y0, x1, y1 = (np.array(sb[0].box) * s).astype(int)
                 cv2.rectangle(tile, (x0, y0), (x1, y1), (255, 220, 0), 1)
-            lv = res.level
-            col = LEVEL_COL[lv]
-            cv2.rectangle(tile, (2, 2), (int(f_title.getlength(title)) + 10, 20), (18, 18, 18), -1)
+            shown = title + (" · 正常光照" if title in normal else "")
+            lv = res.level if res else 0
+            col = LEVEL_COL[lv] if res else (110, 110, 110)
+            cv2.rectangle(tile, (2, 2), (int(f_title.getlength(shown)) + 10, 20), (18, 18, 18), -1)
             cv2.rectangle(tile, (0, 0), (TW - 1, TH - 1), col, 2 + lv)
             block = np.full((TH + BAR, TW, 3), 18, np.uint8)
             block[:TH] = tile
             canvas[r0:r0 + TH + BAR, c0:c0 + TW] = block
+            placed.append((i, c0, r0))
+            if res is None:                        # sky demo: no rocket body held in this frame -> nothing to judge
+                qema[i] = None
+                texts += [((c0 + 6, r0 + 3), shown, f_title, (255, 255, 255)),
+                          ((c0 + 5, r0 + TH + 4), "无框，这一帧不判", f_stat, (170, 170, 170))]
+                continue
             typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
             tm = f"{ms:.1f} ms（均 {sums[i] / cnts[i]:.1f}）"
             if res.quality is not None:
@@ -127,13 +232,15 @@ def main():
                 qema[i] = None
                 qtxt = "画质 -"
             bl_txt = f"{LEVEL_ZH[lv]} {res.score:.2f} {typ}"
-            placed.append((i, c0, r0))
             has = "有框" if sb else "无框"
-            texts += [((c0 + 6, r0 + 3), title, f_title, (255, 255, 255)),
+            texts += [((c0 + 6, r0 + 3), shown, f_title, (255, 255, 255)),
                       ((c0 + 5, r0 + TH + 4), bl_txt, f_stat, col[::-1]),
-                      ((c0 + 12 + int(f_stat.getlength(bl_txt)), r0 + TH + 5), qtxt, f_small, (140, 255, 170)),
-                      ((c0 + TW - 40 - int(f_small.getlength(tm)) - 10, r0 + TH + 6), tm, f_small, (150, 230, 255)),
-                      ((c0 + TW - 38, r0 + TH + 6), has, f_small, (190, 190, 190) if sb else (120, 160, 255))]
+                      ((c0 + 12 + int(f_stat.getlength(bl_txt)), r0 + TH + 5), qtxt, f_small, (140, 255, 170))]
+            if a.sky:                              # every judged tile has a box here: the time alone, right-aligned
+                texts.append(((c0 + TW - 8 - int(f_small.getlength(tm)), r0 + TH + 6), tm, f_small, (150, 230, 255)))
+            else:
+                texts += [((c0 + TW - 40 - int(f_small.getlength(tm)) - 10, r0 + TH + 6), tm, f_small, (150, 230, 255)),
+                          ((c0 + TW - 38, r0 + TH + 6), has, f_small, (190, 190, 190) if sb else (120, 160, 255))]
         qs = [(qema[i], i, c0, r0) for i, c0, r0 in placed if qema[i] is not None]
         best = max(qs) if qs else None
         if best:                                   # the shot the quality score would put on air
@@ -141,9 +248,14 @@ def main():
             cv2.rectangle(canvas, (c0 + TW - 92, r0 + 2), (c0 + TW - 3, r0 + 22), (0, 200, 255), -1)
         pim = Image.fromarray(canvas[..., ::-1])
         d = ImageDraw.Draw(pim)
-        d.text((10, 4), f"逆光程度 + 画质 · 原图 + 单帧检测的正矩形框（模拟客户 YOLO）· 原速，{len(page)} 路同时播放 · "
-                        "画质 = 目标可观测度 0–10（按 3 个 AI 评分员的盲评拟合）· 右下角是这一帧判别的实测耗时",
-               font=f_head, fill=(255, 230, 140))
+        if a.sky:
+            d.text((10, 4), f"只判天空背景：只保留火箭升空后、背景只有天空和云的画面（发射台和地面段已剪掉）· 原速，{len(page)} 路同时播放"
+                            " · 框 = 跟踪系统锁定的箭体（代替客户 YOLO）· 画质 = 目标可观测度 0–10",
+                   font=f_head, fill=(255, 230, 140))
+        else:
+            d.text((10, 4), f"逆光程度 + 画质 · 原图 + 单帧检测的正矩形框（模拟客户 YOLO）· 原速，{len(page)} 路同时播放 · "
+                            "画质 = 目标可观测度 0–10（按 3 个 AI 评分员的盲评拟合）· 右下角是这一帧判别的实测耗时",
+                   font=f_head, fill=(255, 230, 140))
         if best:
             d.text((best[2] + TW - 86, best[3] + 3), "画质最佳", font=f_small, fill=(0, 0, 0))
         x = 10
@@ -151,7 +263,8 @@ def main():
             d.rectangle([x, 31, x + 12, 43], fill=LEVEL_COL[lv][::-1])
             d.text((x + 16, 28), LEVEL_ZH[lv], font=f_small, fill=(230, 230, 230))
             x += 70
-        d.text((x + 10, 28), "逆光程度 ≥0.5 逆光，≥0.9 强逆光 · 无框 = 检测器这一帧没找到 · 橙色角标 = 画质最高的一路",
+        d.text((x + 10, 28), "逆光程度 ≥0.5 逆光，≥0.9 强逆光 · " +
+               ("右下角 = 这一帧判别的实测耗时（与 README 测速条件相同）" if a.sky else "无框 = 检测器这一帧没找到") + " · 橙色角标 = 画质最高的一路",
                font=f_small, fill=(200, 200, 200))
         summ = (f"本帧 {n_judged} 路判别合计 {total_ms:.1f} ms · CPU 单线程，每路按 1080p 原图送入，"
                 "耗时不含目标检测")
@@ -161,8 +274,8 @@ def main():
         enc.stdin.write(np.ascontiguousarray(np.asarray(pim)[..., ::-1]).tobytes())
         if (k + 1) % 250 == 0:
             el = time.time() - t_start
-            print(f"  {k + 1}/{n_out} frames, {el / (k + 1):.2f} s per frame, about {el / (k + 1) * (n_out - k - 1) / 60:.0f} min left, "
-                  f"judge mean {sums.sum() / max(1, cnts.sum()):.2f} ms", flush=True)
+            print(f"  drawn {k + 1}/{n_out} frames, {el / (k + 1):.2f} s per frame, about {el / (k + 1) * (n_out - k - 1) / 60:.0f} min left",
+                  flush=True)
     enc.stdin.close()
     enc.wait()
     logf.close()
