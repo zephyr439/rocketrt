@@ -16,6 +16,10 @@ detail are seen best (client 2026-12-11) -- backlight is one cause of a poor sho
 (dim or hazy picture, a dark object, glare at the object, a tiny or blurred object). Both are fitted to / checked
 against 330 shots rated blind by three AI raters -- vision subagents, not people (outputs/backlight/ratings).
 
+Sky only (SKY_ONLY = True, client 2026-12-12): the product starts the judge once the rocket is in the sky, so the
+picture has no ground, towers or water; the rules for such scenes (glint, glow, skyglow, night, sun_glare) are off and
+their measurements skipped, and a glare rule covers a large part of the sky washed out by a strong light / lens flare.
+
 How: everything is measured on a 240-px thumbnail. The object box (and light the object makes itself: a rocket's
 exhaust: clipped regions touching the box, small or streak-shaped, or beyond its tail -- never a compact sun blob
 beside it) is masked out, so a white object or a bright plume is not mistaken for backlight; a dark picture lit by
@@ -24,12 +28,13 @@ that flame is lit by the object itself (own_lit: never backlit -- no shot is bac
   sun    soft, low-contrast picture with a clipped light source in the background
   sky    a large part (>= 15 %) of the background clipped white (over-exposed sky the object stands in)
   haze   washed out: lifted black level and little colour (veiling glare)
-  night  dark picture with a strong light in the background
-  glint  dense specular specks (sun glitter on water)
-  glow   dark object / ground under a bright, smooth sky (silhouette at dawn / dusk)
-  skyglow  the same when nothing clips (tone-mapped video): much brighter featureless sky over a dark foreground
+  night  dark picture with a strong light in the background                        [off when SKY_ONLY]
+  glint  dense specular specks (sun glitter on water)                              [off when SKY_ONLY]
+  glow   dark object / ground under a bright, smooth sky (dawn / dusk silhouette) [off when SKY_ONLY]
+  skyglow  the same when nothing clips (tone-mapped video): bright featureless sky over dark ground [off when SKY_ONLY]
   subject  open sky around the object and the object clearly darker than that sky (its unlit side faces the camera);
            needs the object box -- in a plain blue sky nothing else shows the light direction
+  glare  a part of the sky washed out near-white (not bluish) and the object darker than the sky around it
 Each rule gives a score in [0, 1] (0.5 on its threshold); the largest is the confidence (conf, the yes/no). The
 backlight score shown is that confidence below 0.5 and the fitted severity above it (graded_score), so a sun right at
 the object reads ~0.95 and a body a little darker than a glowing sky ~0.55 instead of both 1.00.
@@ -65,9 +70,17 @@ _TOPHAT_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 # blue minus red of the picture's top third above which the sky is deep blue = the camera looks away from the sun
 # (glowing skies toward the sun are whitish or warm: blind labels median -21, front-lit normal videos +32 .. +54)
 SKY_BLUE_MAX = 20.0
-RAMP_SCALE = 2.0
+RAMP_SCALE = 2.0         # rule ramps: half-width x this around each threshold (0.5 stays exactly on the threshold)
+# Sky-only operation (client 2026-12-12: the product starts the judge only once the rocket is in the sky -- the picture
+# has no ground, towers or water). The rules for scenes with ground are then off and their measurements skipped:
+# water glint, a dark foreground under a glowing sky (glow, skyglow), a dark scene with a light in it (night), the
+# ragged glare of a low sun over the horizon (sun_glare). On sky-only frames they added false alarms, no hits.
+# SKY_ONLY = False restores them for footage with ground in view.
+SKY_ONLY = True
+GROUND_RULES = ("sun_glare", "glow", "skyglow", "night", "glint")
 SUBJ_PX = 128.0          # the object is analysed with its long side at about this many pixels (quality measures)
-SMALL_OBJECT_PX = 24     # fast mode (width < THUMB_W): objects shorter than this at that width are analysed at full width         # rule ramps: half-width x this around each threshold (0.5 stays exactly on the threshold)
+# fast mode (width < THUMB_W): objects shorter than this at that width are analysed at full width
+SMALL_OBJECT_PX = 24
 
 
 LEVELS = [(0.2, 0, "顺光/正常"), (0.5, 1, "轻微逆光/侧逆光"), (0.9, 2, "逆光"), (9.9, 3, "强逆光")]
@@ -296,28 +309,29 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     mag = cv2.magnitude(cv2.Sobel(gf, cv2.CV_32F, 1, 0, ksize=3), cv2.Sobel(gf, cv2.CV_32F, 0, 1, ksize=3))
     # gradients per pixel grow when the picture is shrunk: bring the value to the 480-px scale the rules were set on
     f["contrast"] = float(mag.mean()) * (W / 480.0) ** 0.46
-    # smooth bright area (veiling glow): large-scale blur on a 1/8 image, gradient inside its brightest 10 %
-    tiny = cv2.resize(gf, (max(4, W // 8), max(4, H // 8)), interpolation=cv2.INTER_AREA)
-    tb = cv2.GaussianBlur(tiny, (0, 0), sigmaX=W / 96)
-    bl = cv2.resize(tb, (W, H), interpolation=cv2.INTER_LINEAR)
-    gm = (bl >= np.percentile(tb, 90) - 1e-3).view(np.uint8)
-    f["glare_smooth"] = cv2.mean(mag, mask=gm)[0] / (f["contrast"] + 1e-6)
-    f["bright"] = np.count_nonzero(g > max(180.0, f["p75"])) / n
-    f["top_bottom"] = cv2.mean(g[: H // 3])[0] - cv2.mean(g[2 * H // 3:])[0]
     tbgr = cv2.mean(small[: H // 3])
     f["top_blue"] = tbgr[0] - tbgr[2]          # blue minus red of the top third: a deep blue sky faces away from the sun
-    # share of the picture that is bright daylight-blue sky (a night or dark scene has none)
-    s2 = small[::2, ::2]                                       # every 2nd pixel is plenty for a share of the picture
-    f["day_sky"] = float(np.count_nonzero((s2[..., 0] >= s2[..., 2].astype(np.int16) + 25) & (hsv[::2, ::2, 2] >= 110))
-                         / max(1, s2.shape[0] * s2.shape[1]))
-    kt = 7 if W == 480 else max(3, int(round(7 * W / 480.0)) | 1)      # speck size scales with the analysis width
-    th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, _TOPHAT_K if kt == 7 else
-                          cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
-    spk = ((th > 40) & (g >= max(f["p95"], 160))).astype(np.uint8)
-    n2, _, st2, _ = _cc(spk) if spk.any() else (0, None, None, None)
-    amax_spk = 12.0 * (W / 480.0) ** 2
-    # specks per 10 000 pixels of the 480-px picture
-    f["glint"] = float((st2[1:, cv2.CC_STAT_AREA] <= max(2.0, amax_spk)).sum() / (n * (480.0 / W) ** 2) * 1e4) if n2 > 1 else 0.0
+    if not SKY_ONLY:                           # measurements of the ground rules (see SKY_ONLY)
+        # smooth bright area (veiling glow): large-scale blur on a 1/8 image, gradient inside its brightest 10 %
+        tiny = cv2.resize(gf, (max(4, W // 8), max(4, H // 8)), interpolation=cv2.INTER_AREA)
+        tb = cv2.GaussianBlur(tiny, (0, 0), sigmaX=W / 96)
+        bl = cv2.resize(tb, (W, H), interpolation=cv2.INTER_LINEAR)
+        gm = (bl >= np.percentile(tb, 90) - 1e-3).view(np.uint8)
+        f["glare_smooth"] = cv2.mean(mag, mask=gm)[0] / (f["contrast"] + 1e-6)
+        f["bright"] = np.count_nonzero(g > max(180.0, f["p75"])) / n
+        f["top_bottom"] = cv2.mean(g[: H // 3])[0] - cv2.mean(g[2 * H // 3:])[0]
+        # share of the picture that is bright daylight-blue sky (a night or dark scene has none)
+        s2 = small[::2, ::2]                                   # every 2nd pixel is plenty for a share of the picture
+        f["day_sky"] = float(np.count_nonzero((s2[..., 0] >= s2[..., 2].astype(np.int16) + 25) & (hsv[::2, ::2, 2] >= 110))
+                             / max(1, s2.shape[0] * s2.shape[1]))
+        kt = 7 if W == 480 else max(3, int(round(7 * W / 480.0)) | 1)  # speck size scales with the analysis width
+        th = cv2.morphologyEx(g, cv2.MORPH_TOPHAT, _TOPHAT_K if kt == 7 else
+                              cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kt, kt)))
+        spk = ((th > 40) & (g >= max(f["p95"], 160))).astype(np.uint8)
+        n2, _, st2, _ = _cc(spk) if spk.any() else (0, None, None, None)
+        amax_spk = 12.0 * (W / 480.0) ** 2
+        # specks per 10 000 pixels of the 480-px picture
+        f["glint"] = float((st2[1:, cv2.CC_STAT_AREA] <= max(2.0, amax_spk)).sum() / (n * (480.0 / W) ** 2) * 1e4) if n2 > 1 else 0.0
 
     # ---- the object and its own light are not background
     def region(t):
@@ -406,6 +420,17 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
     bg = obj == 0
     nbg = np.count_nonzero(bg)
     f["bg_sat"] = (np.count_nonzero((g >= 235) & bg) / nbg) if nbg else np.count_nonzero(g >= 235) / n
+    # ---- veiling glare (sky-only shots; client 2026-12-12: a large strong light source and lens flare are poor shots):
+    # share of the sky that is near-white and not bluish -- washed out by a strong light (sky-only batch of ratings:
+    # separates the shots rated "strong glare / flare" with AUC 0.96; white cloud or smoke and a pale blue sky are
+    # what plain near-white also counted)
+    hs2, b2 = hsv[::2, ::2], bg[::2, ::2]
+    s2b = small[::2, ::2]
+    # glare whitens / warms the sky; a pale blue sky is no glare
+    notblue = s2b[..., 0].astype(np.int16) - s2b[..., 2] <= 10
+    f["glare_white"] = float(np.count_nonzero((hs2[..., 2] >= 205) & (hs2[..., 1] <= 60) & notblue & b2)
+                             / max(1, np.count_nonzero(b2)))
+
     # shape of the largest clipped background region: the sun (or a lamp) is one compact round blob; sun-lit cloud
     # tops, lift-off smoke and plume fragments are ragged (1 = a disc filling the circle around its centre)
     f["bg_blob_round"] = f["bg_halo_warm"] = np.nan
@@ -429,6 +454,7 @@ def measure(img_bgr, targets=None, attached="auto", width=None):
             # colour of the ring around it (1..3 radii): glare of a low sun sits in a warm or white sky, sun-lit
             # cloud tops sit in blue sky -- (red - blue) / brightness, so a dark ring is not counted as warm
             rr_, (cx, cy) = np.sqrt(max(r2, 1.0)), cenc[j]
+        if areas[j] > 0 and not SKY_ONLY:
             ax0, ax1 = int(max(0, cx - 3 * rr_)), int(min(W, cx + 3 * rr_ + 1))
             ay0, ay1 = int(max(0, cy - 3 * rr_)), int(min(H, cy + 3 * rr_ + 1))
             st_ = max(1, int(np.sqrt((ay1 - ay0) * (ax1 - ax0) / 1200.0)))  # a sample of ~1200 px is enough
@@ -560,6 +586,10 @@ RULES = {
     "subject_dark": [("obj_rel", "<=", 0.55, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
                      ("lit_frac", "<=", 0.12, 0.04), ("obj_npx", ">=", 30.0, 7.5),
                      ("own_lit", "<=", 0.5, 0.01)],
+    # veiling glare of a strong light (sun just outside the frame, lens flare): a part of the sky washed out near-white
+    # and the object darker than the sky right around it (client group 2026-12-12; sky-only ratings: fires on none of
+    # the 106 shots rated not backlit)
+    "glare": [("glare_white", ">=", 0.1, 0.03), ("q_rel", "<=", 0.9, 0.05)],
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
     "night": [("mean", "<=", 105.0, 15.0), ("bg_blob_rel", ">=", 0.003, 0.002),  # dark frame, strong light in the
               ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01),         # background, object not lit up,
@@ -570,13 +600,15 @@ RULES = {
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
             "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光", "subject_dark": "机身背光",
-            "sun_glare": "太阳/强光源"}
+            "sun_glare": "太阳/强光源", "glare": "大片强光/光晕"}
 
 
 def cues(f):
     """Score of each rule in [0, 1] (0.5 = on the threshold); a rule is the minimum over its conditions."""
     c = {}
     for name, conds in RULES.items():
+        if SKY_ONLY and name in GROUND_RULES:
+            continue
         s = 1.0
         for k, op, thr, hw in conds:
             x = f.get(k, np.nan)
@@ -592,12 +624,15 @@ def cues(f):
 # ---- subject quality: how well the object's shape and detail can be seen (what a director picks a camera by).
 # Client 2026-12-11: backlight is one cause of a poor shot (reported on its own), but the real criterion is the
 # clarity and observable detail of the target; a dark target in a dim scene is poor too, and the target should stand
-# out brighter than its surroundings. Fitted on 330 shots rated blind by three AI raters -- independent vision
-# subagents, not people (0-10, mean; rater against the other two: Spearman 0.95), outputs/backlight/ratings; the only
-# link to human judgement so far is that they matched the client on the client's three channels. Each factor is a soft
-# step (logistic) on one measurement; the quality is their product -- one failure is enough to make a shot poor.
-# Held out by whole video (leave-one-video-out): Spearman 0.80 against the raters, 87 % of cross-scene pairs in the
-# raters' order (95 % when the raters differ by 3 points or more).
+# out brighter than its surroundings. 2026-12-12: the judge runs only once the rocket is in the sky; a large strong
+# light source and lens flare are poor shots too.
+# Fitted on 484 shots rated blind by three AI raters -- independent vision subagents, not people (0-10, mean; rater
+# against the other two: Spearman 0.95-0.97), outputs/backlight/ratings + ratings2 (270 of them sky-only). Each factor
+# is a soft step (logistic, rising -- every input is oriented so that larger is better) on one measurement; the quality
+# is their product -- one failure is enough to make a shot poor -- capped by the glare of a strong light.
+# Held out by whole video (leave-one-video-out) on the sky-only shots: Spearman 0.75, 85 % of cross-scene pairs in
+# the raters' order. The raters matched the client on the client's three channels and on the client group's example
+# of a negative case (shuttle with sun glare and lens flare) without knowing them.
 def _sun_at(f):
     """0..1: a compact clipped light of real size (not a clipped sky) within ~1 object length of the object."""
     bs = f.get("bg_sat", 0.0)
@@ -607,31 +642,33 @@ def _sun_at(f):
             * (1.0 - _ramp(9.0 if sd != sd else sd, 0.75, 1.0)))
 
 
+def _glare_at(f):
+    """0..1: how much of the sky is washed out near-white by a strong light (veiling glare / lens flare)"""
+    return _ramp(float(np.sqrt(f.get("glare_white", 0.0))), 0.15, 0.5)
+
+
 def _nz(x, d):
     return d if x is None or x != x else x
 
 
 #   name: (measurement -> model input, mean, sd, slope a, centre c)   factor = 1 / (1 + exp(-a * ((x - mean) / sd - c)))
 QUALITY = {
-    "len":       (lambda f: np.log(f["q_len"]), -1.9223, 0.8827, 0.9696, -1.9445),
-    "width":     (lambda f: np.log(max(f["q_width"], 1.0)), 4.1488, 0.8897, 0.1453, 4.1894),
-    "contrast":  (lambda f: np.log(max(f["contrast"], 0.1)), 2.7297, 1.0139, 0.0717, -20.9162),
-    "sun_at":    (lambda f: -_sun_at(f), -0.0626, 0.2335, 1.2995, -3.7660),
-    "abs":       (lambda f: _nz(f.get("q_abs"), 0.3), 0.4809, 0.1671, 0.2683, -5.3347),
-    "sharp":     (lambda f: np.log(max(_nz(f.get("q_sharp"), 3.0), 0.3)), 1.7767, 0.6519, 1.2965, -2.1352),
-    "tex":       (lambda f: np.log1p(_nz(f.get("q_tex"), 0.0)), 3.9758, 0.8248, 0.2223, 6.8354),
-    "top_blue":  (lambda f: float(np.clip(f["top_blue"], -40.0, 60.0)), 15.8103, 29.5315, 0.5328, -2.0449),
-    "rel":       (lambda f: float(np.clip(_nz(f.get("q_rel"), 1.0), 0.0, 2.0)), 1.0520, 0.4594, 0.4060, -18.9614),
-    "ring_grad": (lambda f: np.log1p(_nz(f.get("q_ring_grad"), 0.0)), 2.5075, 1.1184, 0.0800, -17.4196),
-    "rms":       (lambda f: np.log(max(_nz(f.get("q_rms"), 0.02), 0.01)), -1.4817, 0.7554, -3.1456, 1.6381),
+    "len":       (lambda f: np.log(f["q_len"]), -2.0829, 0.9642, 0.8344, -1.5133),
+    "contrast":  (lambda f: np.log(max(f["contrast"], 0.1)), 2.3338, 1.0849, 0.0554, 9.1080),
+    "sun_at":    (lambda f: -_sun_at(f), -0.0423, 0.1932, 1.1207, -4.6590),
+    "abs":       (lambda f: _nz(f.get("q_abs"), 0.3), 0.4754, 0.1707, 3.0400, -1.9821),
+    "sharp":     (lambda f: np.log(max(_nz(f.get("q_sharp"), 3.0), 0.3)), 1.7612, 0.6729, 1.1944, -2.0360),
+    "tex":       (lambda f: np.log1p(_nz(f.get("q_tex"), 0.0)), 3.8464, 0.9929, 0.7711, -2.0240),
+    "top_blue":  (lambda f: float(np.clip(f["top_blue"], -40.0, 60.0)), 19.0657, 29.6231, 0.5219, -2.2746),
+    "rel":       (lambda f: float(np.clip(_nz(f.get("q_rel"), 1.0), 0.0, 2.0)), 1.0924, 0.4419, 0.0578, 17.8266),
 }
-QUALITY_SCALE = 26.7448
+QUALITY_SCALE = 11.6865
 # log factor of a typical good shot (raters >= 7): the factor furthest below it is the main reason of a poor shot
-QUALITY_REF = {"len": -0.063, "width": -0.983, "contrast": -0.191, "sun_at": -0.005, "abs": -0.21, "sharp": -0.043,
-               "tex": -1.604, "top_blue": -0.223, "rel": 0.0, "ring_grad": -0.205, "rms": -0.028}
-ISSUES_ZH = {"len": "目标太小", "width": "目标太细/太远", "contrast": "画面发灰", "sun_at": "强光紧挨目标",
-             "abs": "目标偏暗", "sharp": "轮廓发虚", "tex": "看不清细节", "top_blue": "朝着亮天空",
-             "rel": "目标比背景暗", "ring_grad": "周围发灰", "rms": "目标明暗不均"}
+QUALITY_REF = {"len": -0.152, "contrast": -0.945, "sun_at": -0.004, "abs": -0.004, "sharp": -0.049, "tex": -0.123,
+               "top_blue": -0.201, "rel": -1.308}
+ISSUES_ZH = {"len": "目标太小", "contrast": "画面发灰", "sun_at": "强光紧挨目标", "abs": "目标偏暗",
+             "sharp": "轮廓发虚", "tex": "看不清细节", "top_blue": "朝着亮天空", "rel": "目标比背景暗",
+             "glare": "大片强光/光晕"}
 
 
 def quality_of(f):
@@ -644,23 +681,28 @@ def quality_of(f):
         lg[k] = -float(np.log1p(np.exp(-z)))                     # log of the logistic factor
     q = float(np.clip(QUALITY_SCALE * np.exp(sum(lg.values())), 0.0, 1.0))
     issue = min(lg, key=lambda k: lg[k] - QUALITY_REF[k]) if q < 0.6 else None
+    # a large part of the sky washed out by a strong light / lens flare caps the quality (client group 2026-12-12: a
+    # negative case; sky-only ratings: shots with >= 30 % of such sky average 1.8 / 10)
+    cap = 1.0 - 0.8 * _ramp(float(np.sqrt(f.get("glare_white", 0.0))), 0.3, 0.55)
+    if cap < q:
+        q, issue = cap, ("glare" if cap < 0.6 else issue)
     return q, issue, lg
 
 
 # ---- graded backlight (client 2026-12-11: two channels both showed 1.00, the one with the sun right at the rocket
 # should read much worse). The yes/no stays the rules' (score >= 0.5, recall first); above 0.5 the number is the
 # severity the raters gave, fitted on the same blind ratings (0 none .. 3 severe, mean of the three AI raters):
-#   severity = 0.83 + 0.97 x rule confidence + 1.12 x sun at the object - 0.139 x quality (0..10)
+#   severity = 0.59 + 0.89 x rule confidence + 1.33 x sun at the object + 0.24 x sky glare - 0.090 x quality (0..10)
 # mapped linearly so that rated 'slight' (1) -> 0.5 and 2.5 -> 0.9 (strongly backlit), capped at 1.0.
-SEVERITY = {"mu": (0.5524, 0.0626, 4.6392), "sd": (0.3891, 0.2335, 1.8632), "w": (0.3791, 0.2626, -0.2583),
-            "b": 0.7957, "lo": 1.0, "hi": 2.5}
+SEVERITY = {"mu": (0.4491, 0.0423, 0.1913, 4.4821), "sd": (0.4155, 0.1932, 0.3543, 1.8468),
+            "w": (0.3695, 0.2563, 0.0865, -0.1667), "b": 0.6914, "lo": 1.0, "hi": 2.5}
 
 
 def graded_score(conf, f, quality):
     """Backlight score shown to the user: the rules' confidence below 0.5, the fitted severity above."""
     if conf < 0.5:
         return float(conf)
-    x = (conf, _sun_at(f), 10.0 * quality if quality is not None else SEVERITY["mu"][2])
+    x = (conf, _sun_at(f), _glare_at(f), 10.0 * quality if quality is not None else SEVERITY["mu"][3])
     sev = SEVERITY["b"] + sum(w * (v - m) / s for v, m, s, w in zip(x, SEVERITY["mu"], SEVERITY["sd"], SEVERITY["w"]))
     return float(0.5 + 0.4 * min(1.25, max(0.0, (sev - SEVERITY["lo"]) / (SEVERITY["hi"] - SEVERITY["lo"]))))
 

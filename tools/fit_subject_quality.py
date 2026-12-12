@@ -53,8 +53,9 @@ def logistic_product(th, Z):
     return 10 * np.prod(z, axis=1) * th[-1]
 
 
-def fit_wl(X, y, lam=1e-3, restarts=6):
-    """q = 10 s prod_k logistic(a_k (z_k - c_k)), z = standardised inputs; least squares, analytic gradient."""
+def fit_wl(X, y, lam=1e-3, restarts=6, positive=False):
+    """q = 10 s prod_k logistic(a_k (z_k - c_k)), z = standardised inputs; least squares, analytic gradient.
+    positive: slopes a_k >= 0 (inputs oriented so that larger = better -> every factor acts in its intended direction)"""
     mu, sd = X.mean(0), X.std(0) + 1e-9
     Z = (X - mu) / sd
     n = Z.shape[1]
@@ -72,7 +73,9 @@ def fit_wl(X, y, lam=1e-3, restarts=6):
     best = None
     for s in range(restarts):
         rs = np.random.RandomState(s)
-        res = minimize(loss, np.r_[rs.uniform(0.5, 2, n), rs.uniform(-2.5, 0, n), 1.0], jac=True, method="L-BFGS-B")
+        bounds = [(0.0, None)] * n + [(None, None)] * (n + 1) if positive else None
+        res = minimize(loss, np.r_[rs.uniform(0.5, 2, n), rs.uniform(-2.5, 0, n), 1.0], jac=True, method="L-BFGS-B",
+                       bounds=bounds)
         if best is None or res.fun < best.fun:
             best = res
     return best.x, mu, sd
