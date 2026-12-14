@@ -46,6 +46,9 @@ def run(BL, name, keep=None):
         im = np.ascontiguousarray(th[i, :m["h"]])
         t = BL.targets_from_boxes(m["box"]) if m["box"] else []
         r = BL.analyze(im, t)
+        if not getattr(r, "judged", True):                      # negative list (no box, box too small)
+            out.append(m | {"level": None, "skip": r.skip})
+            continue
         out.append(m | {"level": r.level, "score": r.score, "conf": getattr(r, "conf", r.score), "cue": r.cue,
                         "feats": r.feats, "cues": r.cues, "quality": getattr(r, "quality", None)})
     return out
@@ -59,6 +62,9 @@ def sky_keep(name):
 
 
 def report(N, L, G):
+    sk = lambda rs: collections.Counter(r.get("skip") for r in rs if r["level"] is None)
+    print(f"not judged (negative list): normal {dict(sk(N))}  labels {dict(sk(L))}  guard {dict(sk(G))}")
+    N, L, G = ([r for r in rs if r["level"] is not None] for rs in (N, L, G))
     bk = lambda rs: 100 * np.mean([r["level"] >= 2 for r in rs]) if rs else float("nan")
     nm = lambda rs: 100 * np.mean([r["level"] == 0 for r in rs]) if rs else float("nan")
     for part, sel in (("dev", lambda r: r["video"] in DEV), ("held", lambda r: r["video"] not in DEV), ("all", lambda r: True)):

@@ -96,9 +96,10 @@ class BacklightRouter:
 
     def __call__(self, img, boxes=None, name=None, box_format="xyxy"):
         b = self.classify(img, boxes, name, box_format)
-        route = "backlit" if b.score >= self.thr else "normal"
+        route = "backlit" if b.judged and b.score >= self.thr else "normal"     # not judged (negative list) -> normal
         fn = self.branches[route]
-        r = Routed(route=route, score=round(b.score, 3), kind=b.cue if route == "backlit" else "", cues=b.cues)
+        r = Routed(route=route, score=round(b.score, 3) if b.judged else None, kind=b.cue if route == "backlit" else "",
+                   cues=b.cues)
         if fn is None:
             r.dropped = True
         elif isinstance(fn, RocketRecognizer):

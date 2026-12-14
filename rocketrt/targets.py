@@ -5,7 +5,7 @@
                                   swapped in with one argument; classes= picks the object classes
   make_targets("labels:DIR")      boxes the client already has: YOLO txt files (cls cx cy w h [conf], normalised),
                                   one per picture with the same file stem
-  make_targets("none")            no object information (whole picture: more false alarms, never fewer hits)
+  make_targets("none")            no object information (the judge then returns "not judged": negative list)
 Each returns a callable f(img_bgr, name=None) -> list[Target] in picture coordinates.
 
 In the client's product the boxes come straight from their YOLO, no provider needed:

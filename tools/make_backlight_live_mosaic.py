@@ -9,9 +9,12 @@ tools/make_sky_segments.py are played (pad, lift-off and ground shots cut out), 
 rocket body held by our tracking system (rocketrt.run --log, outputs/backlight/tracklogs; stands in for the client's
 YOLO), and a frame without a held body is not judged. Backlit test videos first, then the normally lit ones.
 
-usage: make_backlight_live_mosaic.py --videos 0-15 --cols 4 --rows 4 --out wall_A.mp4
-  --videos: indices into the longest-first list (printed at start), e.g. 0-15 or 16-25,27,28
+usage: make_backlight_live_mosaic.py --videos 0-8 --cols 3 --rows 3 --tile-w 640 --out wall_1.mp4
+  --videos: indices into the longest-first list (printed at start), e.g. 0-8 or 9-17,19
   --rows:   pad the grid to this many rows (black), so walls of different sizes can be joined
+  --tile-w: tile width in pixels (height 16:9; text scales with it); 3 x 640 = a 1920-wide wall
+  --part:   "1/3" etc.: which group of videos this wall is, shown in the title
+  A picture not judged (no box, or a box below the negative-list size) gets a big magenta cross.
   --sky:    sky-only demo (see above)
   per-frame records (box, level, score, judge ms) go next to the video as .jsonl
 
@@ -41,11 +44,35 @@ from rocketrt.backlight import TYPES_ZH, Target, analyze  # noqa: E402
 
 FFMPEG = str(Path(sys.executable).parent / "ffmpeg")
 FPS = 25
-TW, TH, BAR, HEAD = 480, 270, 26, 50
+TW, TH, BAR, HEAD = 480, 270, 26, 50          # tile size: set from --tile-w in main (text scales by TW / 480)
+CROSS = (255, 0, 255)                          # BGR magenta: the cross over a picture that is not judged
 Res = collections.namedtuple("Res", "score conf level cue quality issue issue_zh")
 
 
 _LOGS = {}
+_FILLED = {}
+_META = {}
+FILLED = ROOT / "outputs/backlight/sky_demo/boxes_filled.json"     # tools/fill_sky_boxes.py: a box on (nearly) every frame
+
+
+def filled_box(path, t, width):
+    """the sky demo's box at time t of this file (tools/fill_sky_boxes.py: tracker / detector / short gaps filled),
+    in pixels of a frame `width` wide, or None"""
+    path = Path(path)
+    if not _FILLED:
+        _FILLED.update({ROOT / f: r for f, r in json.loads(FILLED.read_text()).items()})
+    if path not in _FILLED:
+        return None
+    if path not in _META:
+        cap = cv2.VideoCapture(str(path))
+        _META[path] = (cap.get(cv2.CAP_PROP_FPS) or 25.0, cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        cap.release()
+    fps, w = _META[path]
+    b = _FILLED[path].get(str(int(t * fps + 1e-6)))
+    if b is None:
+        return None
+    s = width / w
+    return [v * s for v in b[:4]]
 
 
 def tracker_box(path, t, width):
@@ -102,7 +129,7 @@ def judge_pass(page, readers, n_out, boxes_of, chunk=8, warm=20):
             t0 = time.perf_counter()
             res = analyze(im, tg)                 # the judgement, as the client would call it
             ms = (time.perf_counter() - t0) * 1000
-            out[(k, i)] = (b, slim(res), ms)
+            out[(k, i)] = (b, slim(res) if getattr(res, "judged", True) else None, ms)   # None: negative list
         done = min(n_out, k0 + chunk)
         if done % 250 < chunk:
             el = time.time() - t_start
@@ -131,9 +158,17 @@ def main():
     ap.add_argument("--max-seconds", type=float, default=0, help="cut short (testing)")
     ap.add_argument("--segments", default="")
     ap.add_argument("--sky", action="store_true")
+    ap.add_argument("--tile-w", type=int, default=480)
+    ap.add_argument("--part", default="")
     a = ap.parse_args()
+    global TW, TH, BAR
+    S = a.tile_w / 480.0
+    u = lambda v: int(round(v * S))
+    TW, TH, BAR = a.tile_w, a.tile_w * 9 // 16, u(26)
     if not a.segments:
-        a.segments = str(ROOT / "outputs/backlight" / ("sky_segments.json" if a.sky else "rocket_segments.json"))
+        boxed = ROOT / "outputs/backlight/sky_segments_boxed.json"          # tools/fill_sky_boxes.py
+        a.segments = str(boxed if a.sky and boxed.exists() and FILLED.exists() else
+                         ROOT / "outputs/backlight" / ("sky_segments.json" if a.sky else "rocket_segments.json"))
     cv2.setNumThreads(1)                   # same condition as the speed numbers in the README (one CPU thread)
     from rocketrt.targets import OurRocketTargets
 
@@ -153,12 +188,16 @@ def main():
         dur = min(dur, a.max_seconds)
     n_out = int(dur * FPS)
     font = next(str(f) for f in FONTS if f.exists())
-    f_head, f_title, f_stat, f_small = (ImageFont.truetype(font, s) for s in (19, 14, 15, 14))
+    f_head = ImageFont.truetype(font, 19)
+    f_title, f_stat, f_small = (ImageFont.truetype(font, u(sz)) for sz in (14, 15, 14))
+    f_legend = ImageFont.truetype(font, 14)
     single = None if a.sky else OurRocketTargets()
 
     def boxes_of(i, rd, t, im):
         if a.sky:
             src, src_t = source_time(rd, t % rd.total)
+            if FILLED.exists():
+                return filled_box(ROOT / src, src_t, im.shape[1])
             return tracker_box(ROOT / src, src_t, im.shape[1])
         sb = [x for x in single(im) if x.kind != "attached"][:1]
         return list(sb[0].box) if sb else None
@@ -208,20 +247,24 @@ def main():
             tile = cv2.resize(im, (TW, TH), interpolation=cv2.INTER_AREA)
             if sb:
                 x0, y0, x1, y1 = (np.array(sb[0].box) * s).astype(int)
-                cv2.rectangle(tile, (x0, y0), (x1, y1), (255, 220, 0), 1)
+                cv2.rectangle(tile, (x0, y0), (x1, y1), (255, 220, 0), max(1, u(1)))
             shown = title + (" · 正常光照" if title in normal else "")
             lv = res.level if res else 0
             col = LEVEL_COL[lv] if res else (110, 110, 110)
-            cv2.rectangle(tile, (2, 2), (int(f_title.getlength(shown)) + 10, 20), (18, 18, 18), -1)
-            cv2.rectangle(tile, (0, 0), (TW - 1, TH - 1), col, 2 + lv)
+            cv2.rectangle(tile, (u(2), u(2)), (int(f_title.getlength(shown)) + u(10), u(20)), (18, 18, 18), -1)
+            if res is None:                        # not judged: a big cross over the picture
+                cv2.line(tile, (0, 0), (TW - 1, TH - 1), CROSS, u(5), cv2.LINE_AA)
+                cv2.line(tile, (TW - 1, 0), (0, TH - 1), CROSS, u(5), cv2.LINE_AA)
+            cv2.rectangle(tile, (0, 0), (TW - 1, TH - 1), col, u(2) + lv)
             block = np.full((TH + BAR, TW, 3), 18, np.uint8)
             block[:TH] = tile
             canvas[r0:r0 + TH + BAR, c0:c0 + TW] = block
             placed.append((i, c0, r0))
             if res is None:                        # sky demo: no rocket body held in this frame -> nothing to judge
                 qema[i] = None
-                texts += [((c0 + 6, r0 + 3), shown, f_title, (255, 255, 255)),
-                          ((c0 + 5, r0 + TH + 4), "无框，这一帧不判", f_stat, (170, 170, 170))]
+                texts += [((c0 + u(6), r0 + u(3)), shown, f_title, (255, 255, 255)),
+                          ((c0 + u(5), r0 + TH + u(4)), "目标框过小，这一帧不检测" if sb else "无框，这一帧不检测", f_stat,
+                           CROSS[::-1])]
                 continue
             typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
             tm = f"{ms:.1f} ms（均 {sums[i] / cnts[i]:.1f}）"
@@ -233,23 +276,24 @@ def main():
                 qtxt = "画质 -"
             bl_txt = f"{LEVEL_ZH[lv]} {res.score:.2f} {typ}"
             has = "有框" if sb else "无框"
-            texts += [((c0 + 6, r0 + 3), shown, f_title, (255, 255, 255)),
-                      ((c0 + 5, r0 + TH + 4), bl_txt, f_stat, col[::-1]),
-                      ((c0 + 12 + int(f_stat.getlength(bl_txt)), r0 + TH + 5), qtxt, f_small, (140, 255, 170))]
+            texts += [((c0 + u(6), r0 + u(3)), shown, f_title, (255, 255, 255)),
+                      ((c0 + u(5), r0 + TH + u(4)), bl_txt, f_stat, col[::-1]),
+                      ((c0 + u(12) + int(f_stat.getlength(bl_txt)), r0 + TH + u(5)), qtxt, f_small, (140, 255, 170))]
             if a.sky:                              # every judged tile has a box here: the time alone, right-aligned
-                texts.append(((c0 + TW - 8 - int(f_small.getlength(tm)), r0 + TH + 6), tm, f_small, (150, 230, 255)))
+                texts.append(((c0 + TW - u(8) - int(f_small.getlength(tm)), r0 + TH + u(6)), tm, f_small, (150, 230, 255)))
             else:
-                texts += [((c0 + TW - 40 - int(f_small.getlength(tm)) - 10, r0 + TH + 6), tm, f_small, (150, 230, 255)),
-                          ((c0 + TW - 38, r0 + TH + 6), has, f_small, (190, 190, 190) if sb else (120, 160, 255))]
+                texts += [((c0 + TW - u(50) - int(f_small.getlength(tm)), r0 + TH + u(6)), tm, f_small, (150, 230, 255)),
+                          ((c0 + TW - u(38), r0 + TH + u(6)), has, f_small, (190, 190, 190) if sb else (120, 160, 255))]
         qs = [(qema[i], i, c0, r0) for i, c0, r0 in placed if qema[i] is not None]
         best = max(qs) if qs else None
         if best:                                   # the shot the quality score would put on air
             _, bi, c0, r0 = best
-            cv2.rectangle(canvas, (c0 + TW - 92, r0 + 2), (c0 + TW - 3, r0 + 22), (0, 200, 255), -1)
+            cv2.rectangle(canvas, (c0 + TW - u(92), r0 + u(2)), (c0 + TW - u(3), r0 + u(22)), (0, 200, 255), -1)
         pim = Image.fromarray(canvas[..., ::-1])
         d = ImageDraw.Draw(pim)
         if a.sky:
-            d.text((10, 4), f"只判天空背景：只保留火箭升空后、背景只有天空和云的画面（发射台和地面段已剪掉）· 原速，{len(page)} 路同时播放"
+            part = f"第 {a.part} 组 · " if a.part else ""
+            d.text((10, 4), f"{part}只判天空背景：只保留火箭升空后、背景只有天空和云的画面（发射台和地面段已剪掉）· 原速，{len(page)} 路同时播放"
                             " · 框 = 跟踪系统锁定的箭体（代替客户 YOLO）· 画质 = 目标可观测度 0–10",
                    font=f_head, fill=(255, 230, 140))
         else:
@@ -257,18 +301,22 @@ def main():
                             "画质 = 目标可观测度 0–10（按 3 个 AI 评分员的盲评拟合）· 右下角是这一帧判别的实测耗时",
                    font=f_head, fill=(255, 230, 140))
         if best:
-            d.text((best[2] + TW - 86, best[3] + 3), "画质最佳", font=f_small, fill=(0, 0, 0))
+            d.text((best[2] + TW - u(86), best[3] + u(3)), "画质最佳", font=f_small, fill=(0, 0, 0))
         x = 10
         for lv in range(4):
             d.rectangle([x, 31, x + 12, 43], fill=LEVEL_COL[lv][::-1])
-            d.text((x + 16, 28), LEVEL_ZH[lv], font=f_small, fill=(230, 230, 230))
+            d.text((x + 16, 28), LEVEL_ZH[lv], font=f_legend, fill=(230, 230, 230))
             x += 70
+        d.line([(x + 2, 32), (x + 14, 44)], fill=CROSS[::-1], width=3)
+        d.line([(x + 14, 32), (x + 2, 44)], fill=CROSS[::-1], width=3)
+        d.text((x + 18, 28), "不检测（无框 / 目标框过小）", font=f_legend, fill=(230, 230, 230))
+        x += 18 + int(f_legend.getlength("不检测（无框 / 目标框过小）")) + 6
         d.text((x + 10, 28), "逆光程度 ≥0.5 逆光，≥0.9 强逆光 · " +
                ("右下角 = 这一帧判别的实测耗时（与 README 测速条件相同）" if a.sky else "无框 = 检测器这一帧没找到") + " · 橙色角标 = 画质最高的一路",
-               font=f_small, fill=(200, 200, 200))
+               font=f_legend, fill=(200, 200, 200))
         summ = (f"本帧 {n_judged} 路判别合计 {total_ms:.1f} ms · CPU 单线程，每路按 1080p 原图送入，"
                 "耗时不含目标检测")
-        d.text((W - 10 - int(f_small.getlength(summ)), 28), summ, font=f_small, fill=(150, 230, 255))
+        d.text((W - 10 - int(f_legend.getlength(summ)), 28), summ, font=f_legend, fill=(150, 230, 255))
         for xy, txt, fnt, fill in texts:
             d.text(xy, txt, font=fnt, fill=fill)
         enc.stdin.write(np.ascontiguousarray(np.asarray(pim)[..., ::-1]).tobytes())
