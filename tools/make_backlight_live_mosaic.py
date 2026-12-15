@@ -40,13 +40,17 @@ sys.path.insert(0, str(ROOT / "tools"))
 from make_backlight_compare import SHAPE, source_time  # noqa: E402
 from make_backlight_grid import ALL, LEVEL_COL, LEVEL_ZH  # noqa: E402
 from make_backlight_wall import FONTS, TileReader  # noqa: E402
-from rocketrt.backlight import TYPES_ZH, Target, analyze  # noqa: E402
+from rocketrt.backlight import TYPES_ZH, BestShot, Target, analyze, level_of  # noqa: E402
 
 FFMPEG = str(Path(sys.executable).parent / "ffmpeg")
 FPS = 25
 TW, TH, BAR, HEAD = 480, 270, 26, 50          # tile size: set from --tile-w in main (text scales by TW / 480)
 CROSS = (255, 0, 255)                          # BGR magenta: the cross over a picture that is not judged
-Res = collections.namedtuple("Res", "score conf level cue quality issue issue_zh")
+# what each tile shows is smoothed as rocketrt.backlight.ChannelJudge / BestShot do (every frame judged and timed;
+# the smoothing only changes what is displayed): backlight score time constant 0.4 s with a +-0.05 hysteresis band,
+# quality for the "best" badge about 2 s, and the badge moves only when another tile is one point better
+SM_TAU, SM_BAND, Q_TAU, BADGE_MARGIN = 0.4, 0.05, 2.0, 0.1
+Res = collections.namedtuple("Res", "score conf level cue quality issue issue_zh dark")
 
 
 _LOGS = {}
@@ -99,7 +103,7 @@ def tracker_box(path, t, width):
 
 def slim(res):
     """the parts of a Backlight result the wall draws"""
-    return (res.score, res.conf, res.level, res.cue, res.quality, res.issue, res.issue_zh)
+    return (res.score, res.conf, res.level, res.cue, res.quality, res.issue, res.issue_zh, getattr(res, "dark", None))
 
 
 def judge_pass(page, readers, n_out, boxes_of, chunk=8, warm=20):
@@ -213,6 +217,9 @@ def main():
     sums = np.zeros(len(page))
     cnts = np.zeros(len(page))
     qema = [None] * len(page)                  # smoothed quality per tile, only for the "director's pick" badge
+    sema, son, seen = [None] * len(page), [None] * len(page), [None] * len(page)   # smoothed score, state, last src/t
+    sm_a, q_a = 1 - np.exp(-1 / (FPS * SM_TAU)), 1 - np.exp(-1 / (FPS * Q_TAU))
+    pick = BestShot(BADGE_MARGIN)
     t_start = time.time()
     for k in range(n_out):
         t = k / FPS
@@ -249,7 +256,18 @@ def main():
                 x0, y0, x1, y1 = (np.array(sb[0].box) * s).astype(int)
                 cv2.rectangle(tile, (x0, y0), (x1, y1), (255, 220, 0), max(1, u(1)))
             shown = title + (" · 正常光照" if title in normal else "")
-            lv = res.level if res else 0
+            if seen[i] is None or seen[i][0] != src or abs(src_t - seen[i][1]) > 0.5:   # new segment: start fresh
+                sema[i] = son[i] = qema[i] = None
+            seen[i] = (src, src_t)
+            if res:
+                sema[i] = res.score if sema[i] is None else sema[i] + sm_a * (res.score - sema[i])
+                son[i] = (sema[i] >= 0.5 if son[i] is None else True if sema[i] >= 0.5 + SM_BAND
+                          else False if sema[i] < 0.5 - SM_BAND else son[i])
+                slv = level_of(sema[i])[0]
+                lv = max(2, slv) if son[i] else min(1, slv)
+            else:
+                sema[i] = son[i] = None
+                lv = 0
             col = LEVEL_COL[lv] if res else (110, 110, 110)
             cv2.rectangle(tile, (u(2), u(2)), (int(f_title.getlength(shown)) + u(10), u(20)), (18, 18, 18), -1)
             if res is None:                        # not judged: a big cross over the picture
@@ -269,12 +287,13 @@ def main():
             typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
             tm = f"{ms:.1f} ms（均 {sums[i] / cnts[i]:.1f}）"
             if res.quality is not None:
-                qema[i] = res.quality if qema[i] is None else 0.8 * qema[i] + 0.2 * res.quality
-                qtxt = f"画质 {10 * res.quality:.1f}" + (f" {res.issue_zh}" if res.issue else "")
+                qema[i] = res.quality if qema[i] is None else qema[i] + q_a * (res.quality - qema[i])
+                why = "主体偏暗" if (res.dark or 0) >= 0.5 else (res.issue_zh if res.issue else "")    # the client's term
+                qtxt = f"画质 {10 * res.quality:.1f}" + (f" {why}" if why else "")
             else:
                 qema[i] = None
                 qtxt = "画质 -"
-            bl_txt = f"{LEVEL_ZH[lv]} {res.score:.2f} {typ}"
+            bl_txt = f"{LEVEL_ZH[lv]} {sema[i]:.2f} {typ}"
             has = "有框" if sb else "无框"
             texts += [((c0 + u(6), r0 + u(3)), shown, f_title, (255, 255, 255)),
                       ((c0 + u(5), r0 + TH + u(4)), bl_txt, f_stat, col[::-1]),
@@ -284,8 +303,9 @@ def main():
             else:
                 texts += [((c0 + TW - u(50) - int(f_small.getlength(tm)), r0 + TH + u(6)), tm, f_small, (150, 230, 255)),
                           ((c0 + TW - u(38), r0 + TH + u(6)), has, f_small, (190, 190, 190) if sb else (120, 160, 255))]
-        qs = [(qema[i], i, c0, r0) for i, c0, r0 in placed if qema[i] is not None]
-        best = max(qs) if qs else None
+        where = {i: (c0, r0) for i, c0, r0 in placed}
+        bi = pick.update([qema[i] if i in where else None for i in range(len(page))])
+        best = (qema[bi], bi, *where[bi]) if bi is not None else None
         if best:                                   # the shot the quality score would put on air
             _, bi, c0, r0 = best
             cv2.rectangle(canvas, (c0 + TW - u(92), r0 + u(2)), (c0 + TW - u(3), r0 + u(22)), (0, 200, 255), -1)
@@ -311,8 +331,8 @@ def main():
         d.line([(x + 14, 32), (x + 2, 44)], fill=CROSS[::-1], width=3)
         d.text((x + 18, 28), "不检测（无框 / 目标框过小）", font=f_legend, fill=(230, 230, 230))
         x += 18 + int(f_legend.getlength("不检测（无框 / 目标框过小）")) + 6
-        d.text((x + 10, 28), "逆光程度 ≥0.5 逆光，≥0.9 强逆光 · " +
-               ("右下角 = 这一帧判别的实测耗时（与 README 测速条件相同）" if a.sky else "无框 = 检测器这一帧没找到") + " · 橙色角标 = 画质最高的一路",
+        d.text((x + 10, 28), "逆光程度（已平滑）≥0.5 逆光，≥0.9 强逆光 · " +
+               ("右下角 = 该帧实测耗时" if a.sky else "无框 = 检测器这一帧没找到") + " · 橙色角标 = 画质最佳（防抖）",
                font=f_legend, fill=(200, 200, 200))
         summ = (f"本帧 {n_judged} 路判别合计 {total_ms:.1f} ms · CPU 单线程，每路按 1080p 原图送入，"
                 "耗时不含目标检测")
