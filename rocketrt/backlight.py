@@ -32,14 +32,18 @@ that flame is lit by the object itself (own_lit: never backlit -- no shot is bac
 (RULES), any one firing -> backlit:
   sun    soft, low-contrast picture with a clipped light source in the background
   sky    a large part (>= 15 %) of the background clipped white (over-exposed sky the object stands in)
-  haze   washed out: lifted black level and little colour (veiling glare)
+  haze   washed out: lifted black level and little colour (veiling glare), with a bright sky
   night  dark picture with a strong light in the background                        [off when SKY_ONLY]
   glint  dense specular specks (sun glitter on water)                              [off when SKY_ONLY]
   glow   dark object / ground under a bright, smooth sky (dawn / dusk silhouette) [off when SKY_ONLY]
   skyglow  the same when nothing clips (tone-mapped video): bright featureless sky over dark ground [off when SKY_ONLY]
-  subject  open sky around the object and the object clearly darker than that sky (its unlit side faces the camera);
-           needs the object box -- in a plain blue sky nothing else shows the light direction
+  subject  open sky around the object and the object clearly darker than that sky (its unlit side faces the camera),
+           with a bright sky behind it (bg_light >= BG_LIGHT); needs the object box -- in a plain blue sky nothing
+           else shows the light direction
   glare  a part of the sky washed out near-white (not bluish) and the object darker than the sky around it
+Backlight and a dark subject are separate (client 2026-12-14: a dark rocket in a dull grey overcast sky "is not
+backlight, but the subject is darker than its surroundings, so the picture is poor"): without a bright or warm-glowing
+sky behind the object it is not backlit; how dark it looks is .dark (>= 0.5: 主体偏暗) and lowers the quality.
 Each rule gives a score in [0, 1] (0.5 on its threshold); the largest is the confidence (conf, the yes/no). The
 backlight score shown is that confidence below 0.5 and the fitted severity above it (graded_score), so a sun right at
 the object reads ~0.95 and a body a little darker than a glowing sky ~0.55 instead of both 1.00.
@@ -133,8 +137,13 @@ class Backlight:
     qfactors: dict = field(default_factory=dict)
     quality_measured: float = None   # quality from the measures alone (QUALITY), before the crop network's correction
     crop_term: float = None          # the crop network's correction (labels' 0..10 scale), None when not run
+    dark: float = None               # 0..1 the object imaged darker than its surroundings (>= 0.5: 主体偏暗), any cause
     judged: bool = True              # False: on the negative list, nothing was judged
     skip: str = None                 # why not judged: SKIP_ZH key ("no_box", "box_small")
+
+    @property
+    def dark_zh(self):
+        return "主体偏暗" if self.dark is not None and self.dark >= 0.5 else ""
 
     @property
     def skip_zh(self):
@@ -479,6 +488,16 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
     # separates the shots rated "strong glare / flare" with AUC 0.96; white cloud or smoke and a pale blue sky are
     # what plain near-white also counted)
     hs2, b2 = hsv[::2, ::2], bg[::2, ::2]
+    # brightest part of the background (V, without the object and its own light): a real backlight has a bright sky
+    # behind the object; a dull overcast sky does not (client 2026-12-14: a dark rocket in a grey overcast sky is not
+    # backlight, it is a poor picture)
+    bv = hs2[..., 2][b2]
+    if bv.size < 20:                 # (nearly) all background taken as the object's own light: a washed-out picture
+        bv = hs2[..., 2].ravel()     # -> the whole picture (demo check 2026-12-15: Psyche #2 glare frames)
+    f["bg_v95"] = _q(bv.astype(np.float32), 0.95)
+    # a warm (not blue) glowing sky -- toward a low sun -- needs less brightness to count: up to WARM_BONUS grey levels
+    # are added when blue minus red of the top third is -15 or lower (none at -5 and above)
+    f["bg_light"] = f["bg_v95"] + WARM_BONUS * _ramp(-f["top_blue"], 5.0, 15.0)
     s2b = small[::2, ::2]
     # glare whitens / warms the sky; a pale blue sky is no glare
     notblue = s2b[..., 0].astype(np.int16) - s2b[..., 2] <= 10
@@ -612,6 +631,17 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
 
 #   (feature, ">=" or "<=", threshold, ramp half-width)    score 0.5 exactly at the threshold
 # dict order = priority of the reported type when several rules are equally sure (most specific first)
+# brightest background (V, 95th percentile, object and its own light excluded) a body-darker-than-sky or washed-out
+# picture needs to count as backlit: client 2026-12-14 -- a dark rocket in a dull grey overcast sky "is not backlight"
+# (a poor picture: quality, issue rel / dark). Rubric labels (639 sky frames, boxes >= 15 %, two AI labellers): among
+# frames with a dark body this separates labelled backlight from merely dark with AUC 0.89.
+BG_LIGHT = 180.0
+# a warm glowing sky (sunrise / sunset haze; rubric labels: "golden / tan hazy glowing sky") counts from 150 on: of the
+# labelled-slight frames the plain threshold dropped, this recovers 5 of 11 and none of the 75 labelled not backlit
+WARM_BONUS = 30.0
+# the picture rubric's "subject dark" flag: object level / background level (q_rel) at or below DARK_REL -> 0.5 and up.
+# Rubric labels: catches 70 % of the frames labelled dark (82 % of clearly dark), flags 8 % of the others.
+DARK_REL = 0.86
 RULES = {
     "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004),  # soft picture + clipped light source
               ("bg_blob_round", ">=", 0.2, 0.05)],                             # that is a compact blob, not ragged clouds
@@ -634,17 +664,23 @@ RULES = {
     # rocket in haze -- so a merely darker body must also be cooler than the sky and large enough to measure; a body
     # far darker than the sky is a silhouette whatever its colour)
     "subject": [("obj_rel", "<=", 0.85, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
+                ("bg_light", ">=", BG_LIGHT, 8.0),                              # a bright sky behind it (not overcast)
                 ("lit_frac", "<=", 0.12, 0.04),                               # and no lit side brighter than the sky
                 ("obj_warm", "<=", 10.0, 5.0), ("obj_npx", ">=", 30.0, 7.5),
                 ("own_lit", "<=", 0.5, 0.01)],                                # not lit by its own flame (night)
     "subject_dark": [("obj_rel", "<=", 0.55, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
+                     ("bg_light", ">=", BG_LIGHT, 8.0),
                      ("lit_frac", "<=", 0.12, 0.04), ("obj_npx", ">=", 30.0, 7.5),
                      ("own_lit", "<=", 0.5, 0.01)],
     # veiling glare of a strong light (sun just outside the frame, lens flare): a part of the sky washed out near-white
     # and the object darker than the sky right around it (client group 2026-12-12; sky-only ratings: fires on none of
     # the 106 shots rated not backlit)
     "glare": [("glare_white", ">=", 0.1, 0.03), ("q_rel", "<=", 0.9, 0.05)],
-    "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 42.0, 8.0)],        # washed out: lifted blacks, little colour
+    # washed out: lifted blacks, little colour (34, was 42 -- 2026-12-15: pale blue / pale cloudy skies with a lit body
+    # sat right on the old limit; rubric labels 7.4 -> 6.0 % false alarms, normal-lit videos 4.2 -> 2.9 %, no labelled
+    # backlight lost)
+    "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 34.0, 8.0),
+              ("bg_light", ">=", BG_LIGHT, 8.0)],                               # by a strong light, not a dull haze
     "night": [("mean", "<=", 105.0, 15.0), ("bg_blob_rel", ">=", 0.003, 0.002),  # dark frame, strong light in the
               ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01),         # background, object not lit up,
               ("day_sky", "<=", 0.03, 0.01),    # no daylit blue sky (deep blue sky is dark in grey levels; a dark
@@ -881,9 +917,11 @@ def analyze(img_bgr, targets=None, attached="auto", width=None, crop_net=None, m
         ct = crop_term(img_bgr, b.box, rgb)
         if ct is not None:
             q, issue = quality_with_crop(qm, ct, f, lg)
+    rel = f.get("q_rel")
+    dark = None if rel is None or rel != rel else float(_ramp(-rel, -DARK_REL - 0.05, -DARK_REL + 0.05))
     # the backlight severity stays on the measured quality it was fitted with
     return Backlight(score=graded_score(c[k], f, qm), cue=k, cues=c, feats=f, conf=float(c[k]), quality=q, issue=issue,
-                     qfactors=lg, quality_measured=qm, crop_term=ct)
+                     qfactors=lg, quality_measured=qm, crop_term=ct, dark=dark)
 
 
 def skip_reason(shape, box, min_box_frac=None):
