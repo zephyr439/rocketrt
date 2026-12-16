@@ -132,7 +132,22 @@ scores, order = rank_shots([(img_cam1, box1), (img_cam2, box2), (img_cam3, box3)
 best = order[0]     # 按画质从高到低；没有框的画面排在最后。scores 是各路的逆光程度
 ```
 
-逆光程度、档位和画质：
+**逆光判别和画质判别分开取**（两个独立的结果，一次测量算出）：
+
+```python
+from rocketrt.backlight import judge, judge_backlight, judge_quality
+bl, q = judge(img, box)          # 两个都要时用这个，只测量一次
+bl.backlit, bl.score          # 逆光判别：是否逆光，逆光程度 0~1
+bl.level_name, bl.type_zh     # 档位（顺光/正常 … 强逆光），逆光类型（太阳/强光源、雾化发白……）
+bl.dark_zh                    # "主体偏暗"或空：箭体比周围暗，属于光线问题，但不算逆光
+q.score, q.issue_zh           # 画质判别：0~10 分，不到 6 分时的主要原因
+bl = judge_backlight(img, box)   # 只要逆光判别
+q = judge_quality(img, box)      # 只要画质判别
+```
+
+`judged` 为 `False` 时是负面清单上的画面（无框、框太小），`skip_zh` 是原因。视频里用 `ChannelJudge` 时，`judge.backlight_verdict()` 和 `judge.quality_verdict()` 给出这一路平滑后的两个结果。
+
+完整结果：
 
 ```python
 from rocketrt.backlight import analyze, targets_from_boxes
@@ -144,7 +159,7 @@ r.quality                 # 画质 0~1：目标的形状和细节看得多清楚
 r.issue_zh                # 画质不到 0.6 时的主要原因，比如"强光紧挨目标""目标比背景暗""目标太小"
 ```
 
-YOLO 这一帧没检出目标时，传 `None`。这时会看整张图来判断：误报会多一些，但不会因此漏判。
+YOLO 这一帧没检出目标时，传 `None`：这一帧不判断（负面清单，`is_backlit` 返回 `None`）。
 
 视频逐帧判断，推荐每路一个 `ChannelJudge`：
 
@@ -175,10 +190,13 @@ while True:
 |---|---|---|
 | `is_backlit(img, boxes=None, box_format="xyxy", thr=0.5)` | `bool`；`None` = 未检测 | 主体是否逆光 |
 | `backlight_score(img, boxes=None, box_format="xyxy")` | `float`，0~1；`None` = 未检测 | 逆光程度，≥ 0.5 即判为逆光，0.5 以上按严重程度分级 |
+| `judge(img, boxes=None, box_format="xyxy")` | `(BacklightVerdict, QualityVerdict)` | 逆光判别和画质判别，两个独立的结果，一次测量 |
+| `judge_backlight(img, boxes=None, box_format="xyxy")` | `BacklightVerdict`：`backlit`、`score`、`level`、`level_name`、`type_zh`、`dark_zh`；`judged` / `skip_zh` | 只要逆光判别 |
+| `judge_quality(img, boxes=None, box_format="xyxy")` | `QualityVerdict`：`score`（0~10）、`quality`（0~1）、`issue_zh`；`judged` / `skip_zh` | 只要画质判别 |
 | `rank_shots([(img, boxes), ...], box_format="xyxy", results=False)` | `(scores, order)` | 多路画面按画质从好到差排序；`results=True` 时再返回每一路的完整结果 |
 | `analyze(img, targets)` | `Backlight` 对象 | 完整结果，见下 |
 | `level_of(score)` | `(档位, 名称)` | 分数换算档位 |
-| `ChannelJudge(every=5, alpha=0.4, thr=0.5, width=None, offset=0, band=0.05, q_alpha=0.1)` | `.update(img, boxes)` → `(backlit, 平滑后的逆光程度, 最近一次完整结果)`；`.quality` 是平滑后的画质 | 每路视频一个：隔几帧判一次并平滑；是否逆光带防抖（≥ thr + band 才变逆光，< thr − band 才变回）；画质平滑约 2 秒 |
+| `ChannelJudge(every=5, alpha=0.4, thr=0.5, width=None, offset=0, band=0.05, q_alpha=0.1)` | `.update(img, boxes)` → `(backlit, 平滑后的逆光程度, 最近一次完整结果)`；`.quality` 是平滑后的画质；`.backlight_verdict()` / `.quality_verdict()` 是平滑后的两个判别结果 | 每路视频一个：隔几帧判一次并平滑；是否逆光带防抖（≥ thr + band 才变逆光，< thr − band 才变回）；画质平滑约 2 秒 |
 | `BestShot(margin=0.1)` | `.update([各路的 .quality])` → 选中的那一路的序号 | 多路选"画质最佳"：另一路的画质要高出 margin（0.1 = 1 分）才切换，不会在差不多的几路之间来回跳 |
 
 上面的函数和 `ChannelJudge` 都可以指定：
@@ -493,6 +511,10 @@ python -m rocketrt.backlight 图片.jpg 812 140 905 620     # 打印 backlit / �
 - **每格右下角是这一帧判别的实测耗时**，测法和 2.5.1 节相同：全部 30,689 次判别，中位 3.1 ms，95% 在 4.4 ms 以内（2026-12-15 重新生成，逆光和主体偏暗已分开，见 2.4.4 节）。
 - **显示的是平滑后的结果**（2026-12-15）：每一帧都判别和计时，但格子下方的逆光程度是 0.4 秒平滑后的值，是否逆光带 ±0.05 的防抖；"画质最佳"角标用 `BestShot`，画质平滑约 2 秒，另一路要高出 1 分才切换；箭体偏暗时，画质后面写"主体偏暗"。
 - 生成：`python tools/fill_sky_boxes.py`，然后 `outputs/backlight/sky_demo/render.sh`（每组 `python tools/make_backlight_live_mosaic.py --sky --videos 0-8 --cols 3 --rows 3 --tile-w 640 --part 1/3 --out wall_1.mp4`）。旧版（两面 4×4）在 `outputs/backlight/sky_demo/old_2026-12-12/`。
+- **逆光判别和画质判别分成两种显示**（2026-12-16，工具已改好，下次重新生成时生效）：同一次判别同时出两段视频。
+  - `backlight_sky_demo.mp4`（逆光判别）：边框颜色按逆光档位，下面写逆光程度、类型和"主体偏暗"；
+  - `quality_sky_demo.mp4`（画质判别）：边框颜色按画质（≥ 7 好、5–7 一般、3–5 差、< 3 很差），下面写平滑后的 0–10 分和不足 6 分时的主要原因，保留"画质最佳"角标；
+  - `--views backlight,quality`（默认）；`--views both` 是以前的合在一起的格式。
 - **正常光照的 7 段**：判断的帧里 5.3% 判为逆光（逆光和主体偏暗分开之前是 21.6%）。
   - 剩下的主要是 STS-114（24%，框落在航天飞机尾部和尾焰上）和 Ariane 5 VA249（16%）；Falcon 9 CRS-14 3%。
   - Falcon 9 NROL-69（阴天灰白天空前的深色箭体）从 99% 降到 0%，改报"主体偏暗"。客户确认这种画面不算逆光，但画面不好。
@@ -578,6 +600,37 @@ python -m rocketrt.backlight 图片.jpg 812 140 905 620     # 打印 backlit / �
 - **但绝对水平比开发数据差很多**：误报 28.6%，开发数据上是 6.3%；偏暗标记也弱一些。
 - **剩下的误报很集中**：32 帧里 24 帧是"雾化发白"规则，来自 Nuri 3 傍晚冲白的画面（14 帧）和 STS-135 阴天（10 帧）。标注员认为后面没有强光，只是画面发灰。开发数据里雾化发白也是误报最多的规则。
 - **下一步可以考虑**：把"雾化发白"从逆光规则改成画质问题（画面发灰）。只能在开发数据上验证；这个想法来自盲测，盲测集不能再用来检验它。
+
+### 2.4.6 新开发集和"雾化发白"规则的修正（2026-12-16）
+
+盲测剩下的误报集中在"亮阴天、傍晚冲白"这类场面，而开发数据里几乎没有这类场面，所以先补素材。
+- **新素材**：只用公共领域来源（美国太空军 DVIDS、NASA 转播里的拜科努尔发射）。白天升空、箭体够大的授权视频大多已经用过，这次共找到 17 次发射：
+  - 真逆光 3 次（目标是 10 次，授权素材里这类最难找）；
+  - 亮但不逆光的阴天、雾霾、雪天 10 次；
+  - 正常光照 4 次。
+- **分组**：按发射次数随机分成开发集 `data/bl_dev5`（8 次）和新盲测集 `data/test_web5`（9 次，从没看过，留作下一次最终检验）。随机分组一开始分得太偏（5 比 12），所以在没看内容的情况下，用固定种子从盲测集的阴天类里抽 3 次挪进开发集。
+- **标注**：开发集的时间窗切成片段（`tools/cut_windows.py`），跟踪系统给框，每秒一帧，共 185 帧（`tools/make_blind_rubric_sheets.py --windows`）。两个 AI 标注员按 2.4.4 节的定义标注，是否逆光 100% 一致；183 帧标为不逆光。黎明剪影那一段天空是暗橙褐色、不发亮，标注员也判为不逆光。
+- **当前版本在新开发集上**（天空背景、框不小于 15% 的 169 帧）：误报 **26.9%**，45 帧里 43 帧是"雾化发白"规则。Progress 80（雪天阴天）36 帧全部误判，Progress 89（阴天）误判 9 帧。和盲测的问题是同一类，现在有开发数据可以修了。
+- **原因**：这条规则只看"黑位抬高、颜色淡、背景亮"。强光造成的发白（光幕眩光）会把整幅画面的对比度压得很低，背景亮的部分接近过曝；平坦的亮阴天背景不过曝，箭体和云的轮廓也还清楚。
+- **修正**：雾化发白再加一个条件：整幅画面的边缘对比度低（`contrast ≤ 5.5`）。不增加新的测量，速度不变。
+- **结果**（新旧版本在完全相同的帧上比较）：
+
+| | 修正前 | 修正后 |
+|---|---|---|
+| 新开发集误报（167 帧） | 26.9% | **5.4%** |
+| 旧开发集误报（502 帧） | 6.0% | **5.4%** |
+| 旧开发集逆光检出：轻微以上 / 明显以上 | 84/108，21/21 | 84/108，21/21 |
+| 正常光照视频的天空帧判为逆光 | 2.9% | **1.9%** |
+| 旧盲标集、全程逆光视频 | — | 不变 |
+
+- **逐帧核对演示**：23,937 帧里只有 62 帧的判断变了，都在原来恰好 0.50 左右的边缘上，主要是正常光照的 CRS-14 和 Progress 96（淡云、淡雾里被照亮的箭体）。逆光视频的检出比例全部不变。
+- **另一个试过的版本**（背景接近过曝时也算）在正常光照视频上多留 2 帧误报，没有采用。
+- **新开发集上还剩 9 帧误报**：
+  - 5 帧是 Progress 80 的白色箭体，比亮灰天空只暗一点点（箭体/天空亮度比 0.83–0.85），正好卡在"箭体比天空暗"规则的门槛上；
+  - 3 帧是自己的尾焰光晕被当成光源；
+  - 1 帧是大片强光规则。
+- **为什么没动"箭体比天空暗"规则**：两套开发数据里，这条规则判为逆光的 34 帧有 28 帧来自同一次发射（Mars 2020 的暖黄天空），样本太窄，现在调会过拟合。
+- 旧开发集的统计顺手修了一个小问题：两个标注员对"框是否在箭体上"意见不一、又没有第三人时，原来按哈希顺序随机取一边，帧数每次运行可能差几帧（582–586）；现在平票的帧一律不计。
 
 ### 2.5 准确率与速度
 

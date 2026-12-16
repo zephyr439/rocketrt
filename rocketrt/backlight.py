@@ -175,6 +175,79 @@ class Backlight:
     def is_backlit(self, thr=0.5):
         return None if not self.judged else self.score >= thr
 
+    def backlight_verdict(self):
+        """the backlight judgement alone (逆光判别), see BacklightVerdict"""
+        if not self.judged:
+            return BacklightVerdict(judged=False, skip=self.skip)
+        return _bl_verdict(self.score, self.score >= 0.5, self.cue, self.dark)
+
+    def quality_verdict(self):
+        """the picture-quality judgement alone (画质判别), see QualityVerdict"""
+        if not self.judged:
+            return QualityVerdict(judged=False, skip=self.skip)
+        return _q_verdict(self.quality, self.issue, self.qfactors)
+
+
+# ---- two separate judgements (user 2026-12-16: keep the quality score and the best-shot pick, but give backlight and
+# quality as two separate outputs and displays). Both come from one measurement of the picture; judge() returns both,
+# judge_backlight() / judge_quality() one of them (same cost: the backlight rules use the subject measures too).
+@dataclass
+class BacklightVerdict:
+    """逆光判别: is there a strong light behind the object, how strong, which kind. dark is the lighting flag 主体偏暗
+    (the object imaged darker than its surroundings, any cause: backlight, overcast, dark paint); it is not backlight."""
+    judged: bool                 # False: negative list (no box / box too small), nothing judged
+    skip: str = None             # SKIP_ZH key when not judged
+    backlit: bool = None         # the yes/no (score >= 0.5; with ChannelJudge: the smoothed state with hysteresis)
+    score: float = None          # 0..1 backlight degree, >= 0.5 backlit, >= 0.9 strongly backlit
+    level: int = None            # 0 normal, 1 slight / side, 2 backlit, 3 strongly backlit
+    level_name: str = ""
+    type: str = None             # strongest rule (RULES key) from level 1 on, else None
+    type_zh: str = ""
+    dark: float = None           # 0..1, >= 0.5: 主体偏暗
+
+    @property
+    def dark_flag(self):
+        return None if not self.judged or self.dark is None else self.dark >= 0.5
+
+    @property
+    def dark_zh(self):
+        return "主体偏暗" if self.dark_flag else ""
+
+    @property
+    def skip_zh(self):
+        return SKIP_ZH.get(self.skip, "") if self.skip else ""
+
+
+@dataclass
+class QualityVerdict:
+    """画质判别: how well the object's shape and detail can be seen (size, contrast, outline, blur, detail, glare...)."""
+    judged: bool
+    skip: str = None
+    quality: float = None        # 0..1 (rank_shots / BestShot order by it)
+    score: float = None          # the same on 0..10
+    issue: str = None            # main reason of a poor shot (ISSUES_ZH key) when quality < 0.6
+    issue_zh: str = ""
+    factors: dict = field(default_factory=dict)
+
+    @property
+    def skip_zh(self):
+        return SKIP_ZH.get(self.skip, "") if self.skip else ""
+
+
+def _bl_verdict(score, on, cue, dark):
+    lv = level_of(score)[0]
+    lv = max(2, lv) if on else min(1, lv)            # the level agrees with the yes/no (smoothed state)
+    typ = cue if lv >= 1 else None
+    return BacklightVerdict(judged=True, backlit=bool(on), score=float(score), level=lv, level_name=LEVELS[lv][2],
+                            type=typ, type_zh=TYPES_ZH.get(typ, "") if typ else "", dark=dark)
+
+
+def _q_verdict(q, issue, factors):
+    if q is None:
+        return QualityVerdict(judged=True)
+    return QualityVerdict(judged=True, quality=float(q), score=round(10.0 * q, 1), issue=issue,
+                          issue_zh=ISSUES_ZH.get(issue, "") if issue else "", factors=dict(factors or {}))
+
 
 @dataclass
 class Target:
@@ -679,8 +752,13 @@ RULES = {
     # washed out: lifted blacks, little colour (34, was 42 -- 2026-12-15: pale blue / pale cloudy skies with a lit body
     # sat right on the old limit; rubric labels 7.4 -> 6.0 % false alarms, normal-lit videos 4.2 -> 2.9 %, no labelled
     # backlight lost)
+    # 2026-12-16: and a soft picture overall (low edge contrast): veiling glare of a strong light flattens the whole
+    # picture, a bright flat overcast does not (the outline of the rocket and the clouds stay crisp). New development
+    # set data/bl_dev5 (snowy / grey overcast at Baikonur): false alarms 26.9 -> 5.4 %; old rubric dev 6.3 -> 5.7 %,
+    # recall unchanged (84 / 108, clear 21 / 21); normal-lit videos 2.9 -> 1.9 %; blind labels and guard unchanged.
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 34.0, 8.0),
-              ("bg_light", ">=", BG_LIGHT, 8.0)],                               # by a strong light, not a dull haze
+              ("bg_light", ">=", BG_LIGHT, 8.0),                                # by a strong light, not a dull haze
+              ("contrast", "<=", 5.5, 1.5)],
     "night": [("mean", "<=", 105.0, 15.0), ("bg_blob_rel", ">=", 0.003, 0.002),  # dark frame, strong light in the
               ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01),         # background, object not lit up,
               ("day_sky", "<=", 0.03, 0.01),    # no daylit blue sky (deep blue sky is dark in grey levels; a dark
@@ -952,6 +1030,24 @@ def is_backlit(img_bgr, boxes=None, box_format="xyxy", thr=0.5, width=None, min_
     return None if s is None else s >= thr
 
 
+def judge(img_bgr, boxes=None, box_format="xyxy", width=None, min_box_frac=None, rgb=None):
+    """Both judgements from one measurement: (BacklightVerdict 逆光判别, QualityVerdict 画质判别).
+    Arguments as is_backlit(). Not judged (negative list): both have judged False and skip set."""
+    r = analyze(img_bgr, targets_from_boxes(boxes, img_bgr.shape, box_format), width=width, min_box_frac=min_box_frac,
+                rgb=rgb)
+    return r.backlight_verdict(), r.quality_verdict()
+
+
+def judge_backlight(img_bgr, boxes=None, box_format="xyxy", width=None, min_box_frac=None, rgb=None):
+    """逆光判别 only (BacklightVerdict): backlit yes/no, degree, level, type, and the 主体偏暗 flag."""
+    return judge(img_bgr, boxes, box_format, width, min_box_frac, rgb)[0]
+
+
+def judge_quality(img_bgr, boxes=None, box_format="xyxy", width=None, min_box_frac=None, rgb=None):
+    """画质判别 only (QualityVerdict): 0..10 quality and the main reason of a poor shot."""
+    return judge(img_bgr, boxes, box_format, width, min_box_frac, rgb)[1]
+
+
 class ChannelJudge:
     """One per video channel: the lighting of a shot changes over seconds, not frames, so judge only every
     `every`-th frame and smooth the score (exponential average). At 25 fps, every=5 is 5 judgements per second at
@@ -1004,6 +1100,23 @@ class ChannelJudge:
         if self.ema is None:                 # last judged picture was on the negative list
             return None, None, self.last
         return self.on, self.ema, self.last
+
+    def backlight_verdict(self):
+        """逆光判别 of this channel, smoothed (state with hysteresis, smoothed degree); None before the first call"""
+        if self.last is None:
+            return None
+        if self.ema is None:
+            return BacklightVerdict(judged=False, skip=self.last.skip)
+        return _bl_verdict(self.ema, self.on, self.last.cue, self.last.dark)
+
+    def quality_verdict(self):
+        """画质判别 of this channel, smoothed quality (main issue from the last judged picture); None before the first
+        call"""
+        if self.last is None:
+            return None
+        if self.ema is None:
+            return QualityVerdict(judged=False, skip=self.last.skip)
+        return _q_verdict(self.quality, self.last.issue, self.last.qfactors)
 
 
 class BestShot:

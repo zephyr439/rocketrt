@@ -16,6 +16,9 @@ usage: make_backlight_live_mosaic.py --videos 0-8 --cols 3 --rows 3 --tile-w 640
   --part:   "1/3" etc.: which group of videos this wall is, shown in the title
   A picture not judged (no box, or a box below the negative-list size) gets a big magenta cross.
   --sky:    sky-only demo (see above)
+  --views:  backlight,quality (default): two videos from one judge pass, <out>_backlight.mp4 (逆光判别: level colour,
+            degree, type, 主体偏暗) and <out>_quality.mp4 (画质判别: quality colour, smoothed 0-10, main issue, the
+            画质最佳 badge); "both" = the earlier combined tile
   per-frame records (box, level, score, judge ms) go next to the video as .jsonl
 
 Timing: two passes. Pass 1 judges every tile frame under the conditions of the README speed numbers: the frames of a
@@ -51,6 +54,13 @@ CROSS = (255, 0, 255)                          # BGR magenta: the cross over a p
 # quality for the "best" badge about 2 s, and the badge moves only when another tile is one point better
 SM_TAU, SM_BAND, Q_TAU, BADGE_MARGIN = 0.4, 0.05, 2.0, 0.1
 Res = collections.namedtuple("Res", "score conf level cue quality issue issue_zh dark")
+# quality view (画质判别): tile frame colour by the smoothed 0-10 quality
+QCOL = {0: (70, 200, 70), 1: (0, 210, 240), 2: (0, 130, 255), 3: (40, 40, 235)}       # BGR: green yellow orange red
+QNAME = {0: "画质好 ≥7", 1: "一般 5–7", 2: "差 3–5", 3: "很差 <3"}
+
+
+def q_band(q):
+    return 0 if q >= 0.7 else 1 if q >= 0.5 else 2 if q >= 0.3 else 3
 
 
 _LOGS = {}
@@ -164,6 +174,8 @@ def main():
     ap.add_argument("--sky", action="store_true")
     ap.add_argument("--tile-w", type=int, default=480)
     ap.add_argument("--part", default="")
+    ap.add_argument("--views", default="backlight,quality",
+                    help="comma list of backlight | quality | both; several -> one video each (<out>_<view>.mp4)")
     a = ap.parse_args()
     global TW, TH, BAR
     S = a.tile_w / 480.0
@@ -210,22 +222,23 @@ def main():
     readers = [TileReader(sg) for _, sg in page]           # fresh readers for the drawing pass
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    enc = subprocess.Popen([FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
-                            "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-crf", "22", "-preset", "medium",
-                            "-pix_fmt", "yuv420p", str(out)], stdin=subprocess.PIPE)
+    views = [v for v in a.views.split(",") if v]
+    outs = {v: (out if len(views) == 1 else out.with_name(f"{out.stem}_{v}{out.suffix}")) for v in views}
+    encs = {v: subprocess.Popen([FFMPEG, "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{W}x{H}",
+                                 "-r", str(FPS), "-i", "-", "-c:v", "libx264", "-crf", "22", "-preset", "medium",
+                                 "-pix_fmt", "yuv420p", str(o)], stdin=subprocess.PIPE) for v, o in outs.items()}
     logf = open(out.with_suffix(".jsonl"), "w")
     sums = np.zeros(len(page))
     cnts = np.zeros(len(page))
-    qema = [None] * len(page)                  # smoothed quality per tile, only for the "director's pick" badge
+    qema = [None] * len(page)                  # smoothed quality per tile (ChannelJudge.quality): shown + badge
     sema, son, seen = [None] * len(page), [None] * len(page), [None] * len(page)   # smoothed score, state, last src/t
     sm_a, q_a = 1 - np.exp(-1 / (FPS * SM_TAU)), 1 - np.exp(-1 / (FPS * Q_TAU))
     pick = BestShot(BADGE_MARGIN)
     t_start = time.time()
     for k in range(n_out):
         t = k / FPS
-        canvas = np.zeros((H, W, 3), np.uint8)
-        texts, total_ms, n_judged = [], 0.0, 0
-        placed = []
+        total_ms, n_judged = 0.0, 0
+        placed = []                            # (i, c0, r0, tile picture with box, title, res, lv, ms)
         for i, ((title, _), rd) in enumerate(zip(page, readers)):
             im = rd.frame(t)
             if im is None:
@@ -247,7 +260,8 @@ def main():
                                    "box": [round(float(v), 1) for v in sb[0].box] if sb else None,
                                    **({"score": round(res.score, 3), "conf": round(res.conf, 3), "level": res.level,
                                        "quality": None if res.quality is None else round(res.quality, 3),
-                                       "issue": res.issue, "ms": round(ms, 3)} if res else {})},
+                                       "issue": res.issue, "dark": None if res.dark is None else round(res.dark, 3),
+                                       "ms": round(ms, 3)} if res else {})},
                                   ensure_ascii=False) + "\n")
             c0, r0 = (i % a.cols) * TW, HEAD + (i // a.cols) * (TH + BAR)
             s = TW / SHAPE[1]
@@ -255,99 +269,127 @@ def main():
             if sb:
                 x0, y0, x1, y1 = (np.array(sb[0].box) * s).astype(int)
                 cv2.rectangle(tile, (x0, y0), (x1, y1), (255, 220, 0), max(1, u(1)))
-            shown = title + (" · 正常光照" if title in normal else "")
             if seen[i] is None or seen[i][0] != src or abs(src_t - seen[i][1]) > 0.5:   # new segment: start fresh
                 sema[i] = son[i] = qema[i] = None
             seen[i] = (src, src_t)
+            lv = 0
             if res:
                 sema[i] = res.score if sema[i] is None else sema[i] + sm_a * (res.score - sema[i])
                 son[i] = (sema[i] >= 0.5 if son[i] is None else True if sema[i] >= 0.5 + SM_BAND
                           else False if sema[i] < 0.5 - SM_BAND else son[i])
                 slv = level_of(sema[i])[0]
                 lv = max(2, slv) if son[i] else min(1, slv)
+                qema[i] = (None if res.quality is None else res.quality if qema[i] is None
+                           else qema[i] + q_a * (res.quality - qema[i]))
             else:
-                sema[i] = son[i] = None
-                lv = 0
-            col = LEVEL_COL[lv] if res else (110, 110, 110)
-            cv2.rectangle(tile, (u(2), u(2)), (int(f_title.getlength(shown)) + u(10), u(20)), (18, 18, 18), -1)
-            if res is None:                        # not judged: a big cross over the picture
-                cv2.line(tile, (0, 0), (TW - 1, TH - 1), CROSS, u(5), cv2.LINE_AA)
-                cv2.line(tile, (TW - 1, 0), (0, TH - 1), CROSS, u(5), cv2.LINE_AA)
-            cv2.rectangle(tile, (0, 0), (TW - 1, TH - 1), col, u(2) + lv)
-            block = np.full((TH + BAR, TW, 3), 18, np.uint8)
-            block[:TH] = tile
-            canvas[r0:r0 + TH + BAR, c0:c0 + TW] = block
-            placed.append((i, c0, r0))
-            if res is None:                        # sky demo: no rocket body held in this frame -> nothing to judge
-                qema[i] = None
-                texts += [((c0 + u(6), r0 + u(3)), shown, f_title, (255, 255, 255)),
-                          ((c0 + u(5), r0 + TH + u(4)), "目标框过小，这一帧不检测" if sb else "无框，这一帧不检测", f_stat,
-                           CROSS[::-1])]
-                continue
-            typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
-            tm = f"{ms:.1f} ms（均 {sums[i] / cnts[i]:.1f}）"
-            if res.quality is not None:
-                qema[i] = res.quality if qema[i] is None else qema[i] + q_a * (res.quality - qema[i])
-                why = "主体偏暗" if (res.dark or 0) >= 0.5 else (res.issue_zh if res.issue else "")    # the client's term
-                qtxt = f"画质 {10 * res.quality:.1f}" + (f" {why}" if why else "")
-            else:
-                qema[i] = None
-                qtxt = "画质 -"
-            bl_txt = f"{LEVEL_ZH[lv]} {sema[i]:.2f} {typ}"
-            has = "有框" if sb else "无框"
-            texts += [((c0 + u(6), r0 + u(3)), shown, f_title, (255, 255, 255)),
-                      ((c0 + u(5), r0 + TH + u(4)), bl_txt, f_stat, col[::-1]),
-                      ((c0 + u(12) + int(f_stat.getlength(bl_txt)), r0 + TH + u(5)), qtxt, f_small, (140, 255, 170))]
-            if a.sky:                              # every judged tile has a box here: the time alone, right-aligned
-                texts.append(((c0 + TW - u(8) - int(f_small.getlength(tm)), r0 + TH + u(6)), tm, f_small, (150, 230, 255)))
-            else:
-                texts += [((c0 + TW - u(50) - int(f_small.getlength(tm)), r0 + TH + u(6)), tm, f_small, (150, 230, 255)),
-                          ((c0 + TW - u(38), r0 + TH + u(6)), has, f_small, (190, 190, 190) if sb else (120, 160, 255))]
-        where = {i: (c0, r0) for i, c0, r0 in placed}
+                sema[i] = son[i] = qema[i] = None
+            placed.append((i, c0, r0, tile, title + (" · 正常光照" if title in normal else ""), res, lv, ms, bool(sb)))
+        where = {p[0]: p for p in placed}
         bi = pick.update([qema[i] if i in where else None for i in range(len(page))])
-        best = (qema[bi], bi, *where[bi]) if bi is not None else None
-        if best:                                   # the shot the quality score would put on air
-            _, bi, c0, r0 = best
-            cv2.rectangle(canvas, (c0 + TW - u(92), r0 + u(2)), (c0 + TW - u(3), r0 + u(22)), (0, 200, 255), -1)
-        pim = Image.fromarray(canvas[..., ::-1])
-        d = ImageDraw.Draw(pim)
-        if a.sky:
-            part = f"第 {a.part} 组 · " if a.part else ""
-            d.text((10, 4), f"{part}只判天空背景：只保留火箭升空后、背景只有天空和云的画面（发射台和地面段已剪掉）· 原速，{len(page)} 路同时播放"
-                            " · 框 = 跟踪系统锁定的箭体（代替客户 YOLO）· 画质 = 目标可观测度 0–10",
-                   font=f_head, fill=(255, 230, 140))
-        else:
-            d.text((10, 4), f"逆光程度 + 画质 · 原图 + 单帧检测的正矩形框（模拟客户 YOLO）· 原速，{len(page)} 路同时播放 · "
-                            "画质 = 目标可观测度 0–10（按 3 个 AI 评分员的盲评拟合）· 右下角是这一帧判别的实测耗时",
-                   font=f_head, fill=(255, 230, 140))
-        if best:
-            d.text((best[2] + TW - u(86), best[3] + u(3)), "画质最佳", font=f_small, fill=(0, 0, 0))
-        x = 10
-        for lv in range(4):
-            d.rectangle([x, 31, x + 12, 43], fill=LEVEL_COL[lv][::-1])
-            d.text((x + 16, 28), LEVEL_ZH[lv], font=f_legend, fill=(230, 230, 230))
-            x += 70
-        d.line([(x + 2, 32), (x + 14, 44)], fill=CROSS[::-1], width=3)
-        d.line([(x + 14, 32), (x + 2, 44)], fill=CROSS[::-1], width=3)
-        d.text((x + 18, 28), "不检测（无框 / 目标框过小）", font=f_legend, fill=(230, 230, 230))
-        x += 18 + int(f_legend.getlength("不检测（无框 / 目标框过小）")) + 6
-        d.text((x + 10, 28), "逆光程度（已平滑）≥0.5 逆光，≥0.9 强逆光 · " +
-               ("右下角 = 该帧实测耗时" if a.sky else "无框 = 检测器这一帧没找到") + " · 橙色角标 = 画质最佳（防抖）",
-               font=f_legend, fill=(200, 200, 200))
-        summ = (f"本帧 {n_judged} 路判别合计 {total_ms:.1f} ms · CPU 单线程，每路按 1080p 原图送入，"
-                "耗时不含目标检测")
-        d.text((W - 10 - int(f_legend.getlength(summ)), 28), summ, font=f_legend, fill=(150, 230, 255))
-        for xy, txt, fnt, fill in texts:
-            d.text(xy, txt, font=fnt, fill=fill)
-        enc.stdin.write(np.ascontiguousarray(np.asarray(pim)[..., ::-1]).tobytes())
+        for view in views:
+            canvas = np.zeros((H, W, 3), np.uint8)
+            texts = []
+            for i, c0, r0, tile0, shown, res, lv, ms, has_box in placed:
+                tile = tile0.copy()
+                if view == "quality":
+                    qv = qema[i]
+                    qb = None if res is None or qv is None else q_band(qv)
+                    col = (110, 110, 110) if qb is None else QCOL[qb]
+                    thick = u(2) + (3 - qb if qb is not None else 0)
+                else:
+                    col = LEVEL_COL[lv] if res else (110, 110, 110)
+                    thick = u(2) + lv
+                cv2.rectangle(tile, (u(2), u(2)), (int(f_title.getlength(shown)) + u(10), u(20)), (18, 18, 18), -1)
+                if res is None:                        # not judged: a big cross over the picture
+                    cv2.line(tile, (0, 0), (TW - 1, TH - 1), CROSS, u(5), cv2.LINE_AA)
+                    cv2.line(tile, (TW - 1, 0), (0, TH - 1), CROSS, u(5), cv2.LINE_AA)
+                cv2.rectangle(tile, (0, 0), (TW - 1, TH - 1), col, thick)
+                block = np.full((TH + BAR, TW, 3), 18, np.uint8)
+                block[:TH] = tile
+                canvas[r0:r0 + TH + BAR, c0:c0 + TW] = block
+                texts.append(((c0 + u(6), r0 + u(3)), shown, f_title, (255, 255, 255)))
+                if res is None:                        # sky demo: no rocket body held in this frame -> nothing to judge
+                    texts.append(((c0 + u(5), r0 + TH + u(4)), "目标框过小，这一帧不检测" if has_box else "无框，这一帧不检测",
+                                  f_stat, CROSS[::-1]))
+                    continue
+                if view == "quality":
+                    qv = qema[i]
+                    main = "画质 -" if qv is None else f"画质 {10 * qv:.1f}"
+                    side = res.issue_zh if (res.issue and qv is not None and qv < 0.6) else ""
+                    mcol = (190, 190, 190) if qv is None else QCOL[q_band(qv)][::-1]
+                    scol = (200, 200, 200)
+                elif view == "backlight":
+                    typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
+                    main = f"{LEVEL_ZH[lv]} {sema[i]:.2f} {typ}"
+                    side = "主体偏暗" if (res.dark or 0) >= 0.5 else ""
+                    mcol, scol = LEVEL_COL[lv][::-1], (255, 170, 120)
+                else:                                  # both, as before
+                    typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
+                    main = f"{LEVEL_ZH[lv]} {sema[i]:.2f} {typ}"
+                    why = "主体偏暗" if (res.dark or 0) >= 0.5 else (res.issue_zh if res.issue else "")
+                    side = "画质 -" if res.quality is None else f"画质 {10 * res.quality:.1f}" + (f" {why}" if why else "")
+                    mcol, scol = LEVEL_COL[lv][::-1], (140, 255, 170)
+                texts += [((c0 + u(5), r0 + TH + u(4)), main, f_stat, mcol),
+                          ((c0 + u(12) + int(f_stat.getlength(main)), r0 + TH + u(5)), side, f_small, scol)]
+                tm = f"{ms:.1f} ms（均 {sums[i] / cnts[i]:.1f}）"
+                if a.sky:                              # every judged tile has a box here: the time alone, right-aligned
+                    texts.append(((c0 + TW - u(8) - int(f_small.getlength(tm)), r0 + TH + u(6)), tm, f_small, (150, 230, 255)))
+                else:
+                    texts += [((c0 + TW - u(50) - int(f_small.getlength(tm)), r0 + TH + u(6)), tm, f_small, (150, 230, 255)),
+                              ((c0 + TW - u(38), r0 + TH + u(6)), "有框" if has_box else "无框", f_small,
+                               (190, 190, 190) if has_box else (120, 160, 255))]
+            badge = view != "backlight" and bi is not None
+            if badge:                                  # the shot the quality score would put on air
+                _, c0, r0 = where[bi][:3]
+                cv2.rectangle(canvas, (c0 + TW - u(92), r0 + u(2)), (c0 + TW - u(3), r0 + u(22)), (0, 200, 255), -1)
+            pim = Image.fromarray(canvas[..., ::-1])
+            d = ImageDraw.Draw(pim)
+            what = {"backlight": "逆光判别", "quality": "画质判别", "both": "逆光程度 + 画质"}[view]
+            if a.sky:
+                part = f"第 {a.part} 组 · " if a.part else ""
+                d.text((10, 4), f"【{what}】{part}只判天空背景：只保留火箭升空后、背景只有天空和云的画面（发射台和地面段已剪掉）· 原速，"
+                                f"{len(page)} 路同时播放 · 框 = 跟踪系统锁定的箭体（代替客户 YOLO）",
+                       font=f_head, fill=(255, 230, 140))
+            else:
+                d.text((10, 4), f"【{what}】原图 + 单帧检测的正矩形框（模拟客户 YOLO）· 原速，{len(page)} 路同时播放 · "
+                                "右下角是这一帧判别的实测耗时", font=f_head, fill=(255, 230, 140))
+            if badge:
+                _, c0, r0 = where[bi][:3]
+                d.text((c0 + TW - u(86), r0 + u(3)), "画质最佳", font=f_small, fill=(0, 0, 0))
+            x = 10
+            legend = ([(QCOL[j], QNAME[j]) for j in range(4)] if view == "quality"
+                      else [(LEVEL_COL[j], LEVEL_ZH[j]) for j in range(4)])
+            for c, name in legend:
+                d.rectangle([x, 31, x + 12, 43], fill=c[::-1])
+                d.text((x + 16, 28), name, font=f_legend, fill=(230, 230, 230))
+                x += 22 + int(f_legend.getlength(name)) + 12
+            d.line([(x + 2, 32), (x + 14, 44)], fill=CROSS[::-1], width=3)
+            d.line([(x + 14, 32), (x + 2, 44)], fill=CROSS[::-1], width=3)
+            d.text((x + 18, 28), "不检测（无框 / 目标框过小）", font=f_legend, fill=(230, 230, 230))
+            x += 18 + int(f_legend.getlength("不检测（无框 / 目标框过小）")) + 6
+            if view == "quality":
+                note = "画质 0–10（已平滑约 2 秒），不足 6 时写主要原因 · 橙色角标 = 画质最佳（别的画面高 1 分才换）"
+            elif view == "backlight":
+                note = "逆光程度（已平滑）≥0.5 逆光，≥0.9 强逆光 · 主体偏暗 = 箭体比周围暗（不算逆光）"
+            else:
+                note = "逆光程度（已平滑）≥0.5 逆光，≥0.9 强逆光 · 画质 = 目标可观测度 0–10 · 橙色角标 = 画质最佳（防抖）"
+            d.text((x + 10, 28), note, font=f_legend, fill=(200, 200, 200))
+            summ = (f"本帧 {n_judged} 路判别合计 {total_ms:.1f} ms · CPU 单线程，每路按 1080p 原图送入，"
+                    "耗时不含目标检测")
+            d.text((W - 10 - int(f_legend.getlength(summ)), 28), summ, font=f_legend, fill=(150, 230, 255))
+            for xy, txt, fnt, fill in texts:
+                d.text(xy, txt, font=fnt, fill=fill)
+            encs[view].stdin.write(np.ascontiguousarray(np.asarray(pim)[..., ::-1]).tobytes())
         if (k + 1) % 250 == 0:
             el = time.time() - t_start
             print(f"  drawn {k + 1}/{n_out} frames, {el / (k + 1):.2f} s per frame, about {el / (k + 1) * (n_out - k - 1) / 60:.0f} min left",
                   flush=True)
-    enc.stdin.close()
-    enc.wait()
+    for e in encs.values():
+        e.stdin.close()
+        e.wait()
     logf.close()
-    print(out, f"{n_out / FPS:.1f} s, {W}x{H}, judge mean {sums.sum() / max(1, cnts.sum()):.2f} ms over {int(cnts.sum())} judgements")
+    print(", ".join(str(o) for o in outs.values()),
+          f"{n_out / FPS:.1f} s, {W}x{H}, judge mean {sums.sum() / max(1, cnts.sum()):.2f} ms over {int(cnts.sum())} judgements")
 
 
 if __name__ == "__main__":
