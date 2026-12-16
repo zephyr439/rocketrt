@@ -26,8 +26,8 @@ picture has no ground, towers or water; the rules for such scenes (glint, glow, 
 their measurements skipped, and a glare rule covers a large part of the sky washed out by a strong light / lens flare.
 
 How: everything is measured on a 240-px thumbnail. The object box (and light the object makes itself: a rocket's
-exhaust: clipped regions touching the box, small or streak-shaped, or beyond its tail -- never a compact sun blob
-beside it) is masked out, so a white object or a bright plume is not mistaken for backlight; a dark picture lit by
+exhaust: clipped regions touching the box, small or streak-shaped, or beyond its tail, or -- sky only, pitched-over
+rocket -- below it; never a compact sun blob beside it) is masked out, so a white object or a bright plume is not mistaken for backlight; a dark picture lit by
 that flame is lit by the object itself (own_lit: never backlit -- no shot is backlit at ignition). Then per-type rules
 (RULES), any one firing -> backlit:
   sun    soft, low-contrast picture with a clipped light source in the background
@@ -38,8 +38,8 @@ that flame is lit by the object itself (own_lit: never backlit -- no shot is bac
   glow   dark object / ground under a bright, smooth sky (dawn / dusk silhouette) [off when SKY_ONLY]
   skyglow  the same when nothing clips (tone-mapped video): bright featureless sky over dark ground [off when SKY_ONLY]
   subject  open sky around the object and the object clearly darker than that sky (its unlit side faces the camera),
-           with a bright sky behind it (bg_light >= BG_LIGHT); needs the object box -- in a plain blue sky nothing
-           else shows the light direction
+           with a bright sky behind it (bg_light >= BG_LIGHT: luminance of a grey / white / warm sky, V of a clear
+           blue one); needs the object box -- in a plain blue sky nothing else shows the light direction
   glare  a part of the sky washed out near-white (not bluish) and the object darker than the sky around it
 Backlight and a dark subject are separate (client 2026-12-14: a dark rocket in a dull grey overcast sky "is not
 backlight, but the subject is darker than its surroundings, so the picture is poor"): without a bright or warm-glowing
@@ -79,6 +79,18 @@ ATTACH_TAIL_MAX = 40.0
 # a picture darker than this (mean grey level) whose clipped light is that flame is lit by the object itself: what glows
 # around the object is lit by it too, so the silhouette / dark-scene rules do not apply (own_lit)
 ATTACH_TAIL_MIN_MEAN = 80.0
+# sky only: a rocket's exhaust trails DOWN the picture, also when the rocket is pitched over (a near-square box, no
+# usable axis), and in such a box the clipped flame may start a little below it. A clipped region of at most
+# ATTACH_ELONG_MAX box areas whose centre lies below the box (centre at least PLUME_DOWN half box lengths lower than
+# the box centre, outside the box) and that touches the box or the strip PLUME_GAP half box lengths below it is the
+# object's own flame. (Development set 6, 2026-12-16: 36 false "sun" frames on the own flame of pitched rockets --
+# Delta IV, Atlas V at dusk, Shuttle, Mengzhou -- 36 -> 14, no labelled backlight lost on any development set.)
+# The sun right behind the object (centre inside or beside the box) is never masked.
+PLUME_DOWN = 0.4
+PLUME_GAP = 1.0
+# only for a box that is not clearly upright (long side < PLUME_ASPECT x short side): an upright rocket has its axis
+# rule above; below it a sun disc the rocket has just climbed past must stay (Starlink sun transit)
+PLUME_ASPECT = 3.0
 _TOPHAT_K = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
 # blue minus red of the picture's top third above which the sky is deep blue = the camera looks away from the sun
 # (glowing skies toward the sun are whitish or warm: blind labels median -21, front-lit normal videos +32 .. +54)
@@ -502,6 +514,10 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
                 m = 0.15 * max(x1 - x0, y1 - y0, 4.0)
                 cv2.rectangle(near, (int(max(0, x0 - m)), int(max(0, y0 - m))),
                               (int(min(W - 1, x1 + m)), int(min(H - 1, y1 + m))), 1, -1)
+                if SKY_ONLY and max(x1 - x0, y1 - y0) < PLUME_ASPECT * min(x1 - x0, y1 - y0):
+                    cv2.rectangle(near, (int(max(0, x0 - m)), int(max(0, y1))),
+                                  (int(min(W - 1, x1 + m)), int(min(H - 1, y1 + PLUME_GAP * max(x1 - x0, y1 - y0) / 2))),
+                                  1, -1)
                 amax += ATTACH_MAX * max(1.0, (x1 - x0) * (y1 - y0))
                 amax_streak += ATTACH_ELONG_MAX * max(1.0, (x1 - x0) * (y1 - y0))
             touch = np.unique(lab0[(near > 0) & (clip > 0)])
@@ -518,19 +534,21 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
                     u = np.array([0.0, 1.0])            # upright object: exhaust below
                 else:
                     u = None
-                axes.append((c, u, max(bw, bh) / 2, max(2.0, min(bw, bh) / 2), max(1.0, bw * bh)))
+                axes.append((c, u, max(bw, bh) / 2, max(2.0, min(bw, bh) / 2), max(1.0, bw * bh), bw, bh))
             own_tail = 0
             for l in touch[touch > 0]:
                 a = st0[l, cv2.CC_STAT_AREA]
                 tail_side = False
-                for c, u, hl, hw, ab in axes:
+                for c, u, hl, hw, ab, bw_, bh_ in axes:
                     # day and night: the object's own flame is never backlight (client 2026-12-11: no shot is backlit
                     # at ignition; earlier this was daylight-only)
-                    if u is None or a > ATTACH_TAIL_MAX * ab:
-                        continue
                     d = cen0[l] - c
-                    along, across = float(d @ u), abs(float(d[0] * u[1] - d[1] * u[0]))
-                    tail_side |= along >= 0.8 * hl and across <= max(3.0 * hw, 0.6 * hl)
+                    if u is not None and a <= ATTACH_TAIL_MAX * ab:
+                        along, across = float(d @ u), abs(float(d[0] * u[1] - d[1] * u[0]))
+                        tail_side |= along >= 0.8 * hl and across <= max(3.0 * hw, 0.6 * hl)
+                    if SKY_ONLY and a <= ATTACH_ELONG_MAX * ab and max(bw_, bh_) < PLUME_ASPECT * min(bw_, bh_):
+                        tail_side |= (d[1] >= PLUME_DOWN * hl
+                                      and not (abs(d[0]) <= bw_ / 2 and abs(d[1]) <= bh_ / 2))
                 if tail_side:
                     own_tail += a
                 if a <= amax or a < 3 or tail_side:    # a speck next to the object, or its exhaust / fireball
@@ -565,12 +583,23 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
     # behind the object; a dull overcast sky does not (client 2026-12-14: a dark rocket in a grey overcast sky is not
     # backlight, it is a poor picture)
     bv = hs2[..., 2][b2]
+    g2 = g[::2, ::2]
+    by = g2[b2]
     if bv.size < 20:                 # (nearly) all background taken as the object's own light: a washed-out picture
         bv = hs2[..., 2].ravel()     # -> the whole picture (demo check 2026-12-15: Psyche #2 glare frames)
+        by = g2.ravel()
     f["bg_v95"] = _q(bv.astype(np.float32), 0.95)
+    # brightness, not the largest colour channel (V): a dull brown haze or a grey sky has a V well above its brightness
+    # (development set 6: PSLV-C61 dawn haze, a sun-transit camera's brown sky, GSLV grey haze -- 21 false alarms)
+    f["bg_y95"] = _q(by.astype(np.float32), 0.95)
     # a warm (not blue) glowing sky -- toward a low sun -- needs less brightness to count: up to WARM_BONUS grey levels
     # are added when blue minus red of the top third is -15 or lower (none at -5 and above)
-    f["bg_light"] = f["bg_v95"] + WARM_BONUS * _ramp(-f["top_blue"], 5.0, 15.0)
+    # In a clear blue sky the body itself shows the light (client 2026-12-10: "蓝天背景+舰体 ... 顺光+逆光就体现在舰体上，
+    # 舰体是亮还是暗"): there the sky's V counts as before (a deep blue sky is dark in grey levels). From a grey / white
+    # / brown sky only real brightness counts (client 2026-12-14: a dark rocket in a dull overcast sky is not backlit).
+    blue = _ramp(f["top_blue"], BLUE_SKY_LO, BLUE_SKY_HI)
+    f["bg_light"] = (f["bg_y95"] + (f["bg_v95"] - f["bg_y95"]) * blue
+                     + WARM_BONUS * _ramp(-f["top_blue"], 5.0, 15.0))
     s2b = small[::2, ::2]
     # glare whitens / warms the sky; a pale blue sky is no glare
     notblue = s2b[..., 0].astype(np.int16) - s2b[..., 2] <= 10
@@ -712,6 +741,7 @@ BG_LIGHT = 180.0
 # a warm glowing sky (sunrise / sunset haze; rubric labels: "golden / tan hazy glowing sky") counts from 150 on: of the
 # labelled-slight frames the plain threshold dropped, this recovers 5 of 11 and none of the 75 labelled not backlit
 WARM_BONUS = 30.0
+BLUE_SKY_LO, BLUE_SKY_HI = 30.0, 50.0   # top_blue: from luminance (<= LO) to V (>= HI)
 # the picture rubric's "subject dark" flag: object level / background level (q_rel) at or below DARK_REL -> 0.5 and up.
 # Rubric labels: catches 70 % of the frames labelled dark (82 % of clearly dark), flags 8 % of the others.
 DARK_REL = 0.86
