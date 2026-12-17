@@ -19,6 +19,9 @@ usage: make_backlight_live_mosaic.py --videos 0-8 --cols 3 --rows 3 --tile-w 640
   --views:  backlight,quality (default): two videos from one judge pass, <out>_backlight.mp4 (逆光判别: level colour,
             degree, type, 主体偏暗) and <out>_quality.mp4 (画质判别: quality colour, smoothed 0-10, main issue, the
             画质最佳 badge); "both" = the earlier combined tile
+  --boxes:  box file of the sky demo ({source file: {frame index: box}}, tools/fill_sky_boxes.py); default the sky demo's
+  --head:   header text instead of the sky-demo description (e.g. a showcase group title)
+  --keep-order: play the videos in the order of the segments file instead of longest first
   per-frame records (box, level, score, judge ms) go next to the video as .jsonl
 
 Timing: two passes. Pass 1 judges every tile frame under the conditions of the README speed numbers: the frames of a
@@ -176,8 +179,13 @@ def main():
     ap.add_argument("--part", default="")
     ap.add_argument("--views", default="backlight,quality",
                     help="comma list of backlight | quality | both; several -> one video each (<out>_<view>.mp4)")
+    ap.add_argument("--boxes", default="")
+    ap.add_argument("--head", default="")
+    ap.add_argument("--keep-order", action="store_true")
     a = ap.parse_args()
-    global TW, TH, BAR
+    global TW, TH, BAR, FILLED
+    if a.boxes:
+        FILLED = Path(a.boxes).resolve()
     S = a.tile_w / 480.0
     u = lambda v: int(round(v * S))
     TW, TH, BAR = a.tile_w, a.tile_w * 9 // 16, u(26)
@@ -192,7 +200,8 @@ def main():
     normal = set(segs.get("_normal", []))
     titles = [t for t, _ in ALL] + [t for t in segs if not t.startswith("_") and t not in dict(ALL)]
     vids = [(title, [(ROOT / f, t0, t1) for f, t0, t1 in segs[title]]) for title in titles if segs.get(title)]
-    vids = sorted(vids, key=lambda v: (v[0] in normal, -TileReader(v[1]).total))    # backlit first, longest first
+    if not a.keep_order:
+        vids = sorted(vids, key=lambda v: (v[0] in normal, -TileReader(v[1]).total))    # backlit first, longest first
     page = [vids[i] for i in parse_idx(a.videos)]
     print("videos:", ", ".join(t for t, _ in page), flush=True)
     readers = [TileReader(sg) for _, sg in page]
@@ -345,7 +354,11 @@ def main():
             pim = Image.fromarray(canvas[..., ::-1])
             d = ImageDraw.Draw(pim)
             what = {"backlight": "逆光判别", "quality": "画质判别", "both": "逆光程度 + 画质"}[view]
-            if a.sky:
+            if a.sky and a.head:
+                part = f"第 {a.part} 组 · " if a.part else ""
+                d.text((10, 4), f"【{what}】{part}{a.head} · 原速，{len(page)} 路同时播放 · 框 = 跟踪系统锁定的箭体（代替客户 YOLO）",
+                       font=f_head, fill=(255, 230, 140))
+            elif a.sky:
                 part = f"第 {a.part} 组 · " if a.part else ""
                 d.text((10, 4), f"【{what}】{part}只判天空背景：只保留火箭升空后、背景只有天空和云的画面（发射台和地面段已剪掉）· 原速，"
                                 f"{len(page)} 路同时播放 · 框 = 跟踪系统锁定的箭体（代替客户 YOLO）",

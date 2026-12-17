@@ -53,7 +53,11 @@ def spans_by_file(segs):
 
 
 def tracker_rows(path):
-    log = ROOT / "outputs/backlight/tracklogs" / f"{path.parent.name}__{path.stem}.jsonl"
+    return tracker_rows_at(ROOT / "outputs/backlight/tracklogs" / f"{path.parent.name}__{path.stem}.jsonl")
+
+
+def tracker_rows_at(log):
+    """{frame index: [x0, y0, x1, y1]} of the body the tracker held (status LOCKED, body mode), from a rocketrt.run log"""
     rows = {}
     for r in map(json.loads, open(log)) if log.exists() else []:
         if r.get("status") == "LOCKED" and r.get("mode") == "body" and r.get("obb"):
