@@ -41,7 +41,8 @@ that flame is lit by the object itself (own_lit: never backlit -- no shot is bac
            with a bright sky behind it (bg_light >= BG_LIGHT: luminance of a grey / white / warm sky, V of a clear
            blue one); needs the object box -- in a plain blue sky nothing else shows the light direction. The sky
            the body is compared with is at most as bright as the blue sky in the picture (a sunlit white cloud behind
-           the body is no light source)
+           the body is no light source). In a grey / white sky (sky_sat < GREY_SKY_SAT: overcast, snow, fog, white
+           haze) the body must be clearly darker (subject_grey, obj_rel <= GREY_REL)
   subject_warm  the same in a warm-coloured sky (sunrise / sunset glow), which need not be bright: a body darker and
            cooler than that sky
   subject_twi  a clearly dark body (silhouette, no lit side) against a deep-blue / blue-violet twilight sky: coloured,
@@ -755,6 +756,9 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
     # a clearly lit object (much brighter than the bright part of its surround): front light, even in a dark
     # picture (a pad under floodlights at night)
     f["subj_lit"] = float(f.get("obj_rel", np.nan) >= 1.6)
+    # the body against the sky around it (obj_rel) for the sun rules; 1.0 (neutral) when it cannot be measured
+    orl = f.get("obj_rel", np.nan)
+    f["body_rel"] = float(orl) if orl is not None and orl == orl else 1.0
     # a dark picture whose light is the object's own exhaust / fireball (clipped, beyond its tail): what glows around
     # the object is lit by that, not by the sky
     f["own_lit"] = float(f["own_tail"] > 0 and f["mean"] < ATTACH_TAIL_MIN_MEAN)
@@ -787,11 +791,26 @@ TWI_REL, TWI_SKY_LO, TWI_SKY_HI = 0.6, 40.0, 150.0
 # "slight" level). 2026-12-17: the yes/no cannot change (same threshold); of the frames this takes out of the slight
 # level, AI labellers saw no light on 94 % (the base rate of the whole set) -- it was noise
 SUN_SAT, SUN_SAT_HW = 0.007, 0.002
+# grey / white sky (saturation of the sky around the box below GREY_SKY_SAT: overcast, snow, fog, white haze): the body
+# must be clearly darker than the sky (obj_rel <= GREY_REL instead of 0.85) to count as backlit (subject_grey). A
+# bright flat sky makes a lit grey or white body look a little darker than the sky without any light behind it
+# (client 2026-12-14: a dark rocket in a grey overcast sky is not backlight). 2026-12-18, development sets (3,211 sky
+# frames incl. test_web8): clear not backlit 69 -> 50 (snow fog, snowy overcast at Baikonur, white haze, overcast),
+# strong 65/66 unchanged; coloured skies (sunrise / sunset glow, user 2026-12-17) keep 0.85
+GREY_SKY_SAT, GREY_REL = 0.10, 0.80
+# the sun rules need a body that is not clearly brighter than its surround (body_rel <= BODY_LIT_REL): a body lit up
+# brighter than the sky around it faces the light, so a clipped spot elsewhere in the picture (a sunlit cloud edge, a
+# glint, a small bright patch far from the rocket) is not behind it. 2026-12-18, development sets (3,211 sky frames):
+# clear not backlit 50 -> 40 (Naro flight 3 pale haze 8, CRS-14, STS-114), strong and border unchanged. obj_rel (body
+# pixels only), not q_rel: a bright flame inside the box would lift q_rel (Shenzhou-24 sunrise: q_rel 1.8, obj_rel 0.95)
+BODY_LIT_REL = 1.2
 RULES = {
     "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", SUN_SAT, SUN_SAT_HW),  # soft picture + clipped light
-              ("bg_blob_round", ">=", 0.2, 0.05)],                             # that is a compact blob, not ragged clouds
+              ("bg_blob_round", ">=", 0.2, 0.05),                              # that is a compact blob, not ragged clouds
+              ("body_rel", "<=", BODY_LIT_REL, 0.05)],                         # body not lit up from the front
     "sun_glare": [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", SUN_SAT, SUN_SAT_HW),  # or ragged glare of a low sun:
-                  ("bg_halo_warm", ">=", 0.0, 0.015)],                          # in a warm / white sky, not in blue sky
+                  ("bg_halo_warm", ">=", 0.0, 0.015),                           # in a warm / white sky, not in blue sky
+                  ("body_rel", "<=", BODY_LIT_REL, 0.05)],
     "sky":   [("bg_sat", ">=", 0.15, 0.05)],                                  # >= 15 % of the background clipped white
     "glow":  [("p1", "<=", 54.0, 10.0), ("bright", "<=", 0.137, 0.05),       # dark object / ground under a glowing,
               ("top_bottom", ">=", 20.0, 8.0), ("glare_smooth", ">=", 0.65, 0.08),  # smooth sky
@@ -812,7 +831,12 @@ RULES = {
                 ("bg_light", ">=", BG_LIGHT, 8.0),                              # a bright sky behind it (not overcast)
                 ("lit_frac", "<=", 0.12, 0.04),                               # and no lit side brighter than the sky
                 ("obj_warm", "<=", 10.0, 5.0), ("obj_npx", ">=", 30.0, 7.5),
-                ("own_lit", "<=", 0.5, 0.01)],                                # not lit by its own flame (night)
+                ("own_lit", "<=", 0.5, 0.01),                                 # not lit by its own flame (night)
+                ("sky_sat", ">=", GREY_SKY_SAT, 0.01)],                       # a sky with some colour ...
+    "subject_grey": [("obj_rel", "<=", GREY_REL, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
+                     ("bg_light", ">=", BG_LIGHT, 8.0), ("lit_frac", "<=", 0.12, 0.04),
+                     ("obj_warm", "<=", 10.0, 5.0), ("obj_npx", ">=", 30.0, 7.5), ("own_lit", "<=", 0.5, 0.01),
+                     ("sky_sat", "<=", GREY_SKY_SAT, 0.01)],                  # ... or a grey / white one: clearly darker
     "subject_dark": [("obj_rel", "<=", 0.55, 0.05), ("sky_frac", ">=", 0.35, 0.1), ("sky_v", ">=", 90.0, 20.0),
                      ("bg_light", ">=", BG_LIGHT, 8.0),
                      ("lit_frac", "<=", 0.12, 0.04), ("obj_npx", ">=", 30.0, 7.5),
@@ -840,7 +864,9 @@ RULES = {
     # veiling glare of a strong light (sun just outside the frame, lens flare): a part of the sky washed out near-white
     # and the object darker than the sky right around it (client group 2026-12-12; sky-only ratings: fires on none of
     # the 106 shots rated not backlit)
-    "glare": [("glare_white", ">=", 0.1, 0.03), ("q_rel", "<=", 0.9, 0.05)],
+    # 2026-12-18: and a bright background (veiling glare of a strong light; a dull white overcast or a pale sky with a
+    # darker body is not): development sets, clear not backlit 40 -> 37, dim not backlit 106 -> 104, one border frame
+    "glare": [("glare_white", ">=", 0.1, 0.03), ("q_rel", "<=", 0.9, 0.05), ("bg_light", ">=", 215.0, 5.0)],
     # washed out: lifted blacks, little colour (34, was 42 -- 2026-12-15: pale blue / pale cloudy skies with a lit body
     # sat right on the old limit; rubric labels 7.4 -> 6.0 % false alarms, normal-lit videos 4.2 -> 2.9 %, no labelled
     # backlight lost)
@@ -859,7 +885,7 @@ RULES = {
     "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
-            "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光", "subject_dark": "机身背光", "subject_warm": "机身背光", "subject_twi": "机身背光",
+            "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光", "subject_grey": "机身背光", "subject_dark": "机身背光", "subject_warm": "机身背光", "subject_twi": "机身背光",
             "sun_glare": "太阳/强光源", "glare": "大片强光/光晕"}
 
 
