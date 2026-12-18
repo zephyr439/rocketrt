@@ -296,6 +296,15 @@ def smoothed_at_labels(snap):
 
 WANT = {"strong": True, "clear_bl": True, "clear_no": False, "dim_no": False}
 CATN = ["strong", "clear_bl", "border", "dim_no", "clear_no"]
+# sub-scenes (client 2026-12-18: evaluate the hard scene types on their own), by the scene hint the collectors put in
+# the video / folder name (their eye, not a judge measurement)
+SUBSCENES = {
+    "white/grey overcast, snow, fog, haze": r"overcast|snow|fog|whitehaze|whitesky|palesky|greyhaze|_haze|washout|whitecloud",
+    "deep-blue / violet twilight": r"twilight|_dusk|predawn|darksilhouette|lavender|tealsky|gaofen302_dawnglow|lsar01b_dawnglow",
+    "sunrise / sunset glow": r"sunrise|sunset|dawnglow|eveningglow|goldenhaze|goldhaze|salmonhaze|beigehaze|sunglow|dawnhaze",
+    "sun / glare in the picture": r"sunglare|suntransit|sunflare|sunbehind|glare|sunbeside|sunhalo",
+    "blue sky": r"bluesky|seabluesky|frontlit",
+}
 
 
 def pct(a, b):
@@ -398,6 +407,24 @@ def compare(a):
                 print(f"    {c:9s} n {len(ks):5d}   {na:4d} {pct(na, len(ks))}  ->  {nb:4d} {pct(nb, len(ks))}")
                 if c in WANT and ks:
                     summ.append((f"shown {c} {'hit' if WANT[c] else 'false alarm'}", na, nb, len(ks), WANT[c]))
+
+    # ---- sub-scenes (labelled frames)
+    if A["labels"] and Bn["labels"]:
+        import re
+        keys = sorted(set(A["labels"]) & set(Bn["labels"]))
+        on = lambda S, k: S["labels"][k]["res"] is not None and S["labels"][k]["res"][0] >= 0.5
+        print("\n== sub-scenes (collectors' scene hint in the video name), labelled frames judged backlit, base -> new")
+        for nm, pat in SUBSCENES.items():
+            ks = [k for k in keys if A["labels"][k]["video"] and re.search(pat, str(A["labels"][k]["video"]), re.I)]
+            if not ks:
+                continue
+            nv = len({A["labels"][k]["video"] for k in ks})
+            parts = []
+            for c in ("strong", "border", "dim_no", "clear_no"):
+                kc = [k for k in ks if A["labels"][k]["cat"] == c]
+                if kc:
+                    parts.append(f"{c} {sum(on(A, k) for k in kc)} -> {sum(on(Bn, k) for k in kc)} /{len(kc)}")
+            print(f"  {nm:38s} {len(ks):4d} frames {nv:3d} videos: " + ", ".join(parts))
 
     # ---- demo
     if A["demo"] and Bn["demo"]:
