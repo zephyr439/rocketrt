@@ -149,6 +149,49 @@ SKIP_ZH = {"no_box": "无目标框，未检测", "box_small": "目标框过小�
 CONF_CAL = ((0.0, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0), (0.06, 0.11, 0.18, 0.27, 0.42, 0.47, 0.57, 0.69, 0.86))
 
 
+# learned veto (2026-12-18): when the rules call a frame backlit, a gradient-boosting model on the same measurements
+# (trained on the development sets' AI labels, not humans: probability that labellers see backlight) vetoes the verdict
+# when it finds backlight very unlikely (p < VETO_T). Tested blind twice before use (frozen before any look): test_web9
+# clear not backlit 7 -> 6, dim not backlit 15 -> 12; test_web10 12 -> 10, 7 -> 5; clear backlit 20 / 22 both with and
+# without it. Plain numpy trees (backlight_veto.npz, exported from scikit-learn; outputs/backlight/round15), no extra
+# dependency, ~0.1 ms, only run when the rules say backlit. A vetoed frame is shown at most VETO_CAP ("slight").
+# OFF by default: the labellers it learned from call a dark body in a blue or violet sky "no light" (dim, light 0),
+# while the client counts it as backlight (2026-12-10: in a blue sky the body shows the light; demo Qianfan 01: 15
+# frames would be vetoed) and the user counts a dark body in a violet dawn sky as slight backlight (LSAR-01B). Turn it on
+# (USE_VETO = True) only if the labellers' stricter reading is wanted. Development sets (in-sample): dim not backlit
+# 126 -> 101, clear not backlit 53 -> 46, strong unchanged.
+USE_VETO = False
+VETO_CAP = 0.3
+VETO_FILE = Path(__file__).with_name("backlight_veto.npz")
+_VETO = None
+
+
+def _veto_model():
+    global _VETO
+    if _VETO is None:
+        fn = VETO_FILE if VETO_FILE.exists() else Path(__file__).resolve().parents[1] / "rocketrt" / VETO_FILE.name
+        if not fn.exists():                                # a copy of this module outside the package (replays)
+            import importlib.util
+            fn = Path(importlib.util.find_spec("rocketrt").origin).parent / VETO_FILE.name
+        z = np.load(fn)
+        _VETO = {k: z[k] for k in z.files}
+        _VETO["names"] = [str(n) for n in _VETO["names"]]
+        _VETO["rows"] = np.arange(_VETO["feat"].shape[0])
+    return _VETO
+
+
+def veto_prob(f):
+    """0..1: the learned model's probability that labellers would call a frame with measurements f backlit"""
+    V = _veto_model()
+    x = np.array([f.get(n, np.nan) if f.get(n) is not None else np.nan for n in V["names"]], np.float64)
+    r, idx = V["rows"], np.zeros(len(V["rows"]), np.int64)
+    for _ in range(V["feat"].shape[1].bit_length()):
+        xv = x[V["feat"][r, idx]]
+        go_left = np.where(np.isnan(xv), V["mleft"][r, idx] == 1, xv <= V["thr"][r, idx])
+        idx = np.where(V["leaf"][r, idx] == 1, idx, np.where(go_left, V["left"][r, idx], V["right"][r, idx]))
+    return float(1.0 / (1.0 + np.exp(-(float(V["base"]) + V["val"][r, idx].sum()))))
+
+
 def confidence_of(conf):
     """0..1: share of labellers who would call a frame with this rule confidence backlit (CONF_CAL)"""
     return None if conf is None else float(np.interp(conf, CONF_CAL[0], CONF_CAL[1]))
@@ -177,6 +220,7 @@ class Backlight:
     quality_measured: float = None   # quality from the measures alone (QUALITY), before the crop network's correction
     crop_term: float = None          # the crop network's correction (labels' 0..10 scale), None when not run
     dark: float = None               # 0..1 the object imaged darker than its surroundings (>= 0.5: 主体偏暗), any cause
+    veto: float = None               # learned veto probability (USE_VETO; None when not run); < VETO_T: vetoed
     judged: bool = True              # False: on the negative list, nothing was judged
     skip: str = None                 # why not judged: SKIP_ZH key ("no_box", "box_small")
 
@@ -1141,9 +1185,14 @@ def analyze(img_bgr, targets=None, attached="auto", width=None, crop_net=None, m
             q, issue = quality_with_crop(qm, ct, f, lg)
     rel = f.get("q_rel")
     dark = None if rel is None or rel != rel else float(_ramp(-rel, -DARK_REL - 0.05, -DARK_REL + 0.05))
+    conf, vp = float(c[k]), None
+    if USE_VETO and conf >= 0.5:
+        vp = veto_prob(f)
+        if vp < float(_veto_model()["veto_t"]):
+            conf = min(conf, VETO_CAP)                     # vetoed: at most "slight"
     # the backlight severity stays on the measured quality it was fitted with
-    return Backlight(score=graded_score(c[k], f, qm), cue=k, cues=c, feats=f, conf=float(c[k]), quality=q, issue=issue,
-                     qfactors=lg, quality_measured=qm, crop_term=ct, dark=dark)
+    return Backlight(score=graded_score(conf, f, qm), cue=k, cues=c, feats=f, conf=conf, quality=q, issue=issue,
+                     qfactors=lg, quality_measured=qm, crop_term=ct, dark=dark, veto=vp)
 
 
 def skip_reason(shape, box, min_box_frac=None):
