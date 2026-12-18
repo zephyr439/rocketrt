@@ -300,7 +300,7 @@ CATN = ["strong", "clear_bl", "border", "dim_no", "clear_no"]
 # the video / folder name (their eye, not a judge measurement)
 SUBSCENES = {
     "white/grey overcast, snow, fog, haze": r"overcast|snow|fog|whitehaze|whitesky|palesky|greyhaze|_haze|washout|whitecloud",
-    "deep-blue / violet twilight": r"twilight|_dusk|predawn|darksilhouette|lavender|tealsky|gaofen302_dawnglow|lsar01b_dawnglow",
+    "deep-blue / violet twilight": r"twilight|dusk|predawn|bluedawn|violet|darksilhouette|lavender|tealsky|gaofen302_dawnglow|lsar01b_dawnglow",
     "sunrise / sunset glow": r"sunrise|sunset|dawnglow|eveningglow|goldenhaze|goldhaze|salmonhaze|beigehaze|sunglow|dawnhaze",
     "sun / glare in the picture": r"sunglare|suntransit|sunflare|sunbehind|glare|sunbeside|sunhalo",
     "blue sky": r"bluesky|seabluesky|frontlit",
