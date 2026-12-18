@@ -46,7 +46,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 from make_backlight_compare import SHAPE, source_time  # noqa: E402
 from make_backlight_grid import ALL, LEVEL_COL, LEVEL_ZH  # noqa: E402
 from make_backlight_wall import FONTS, TileReader  # noqa: E402
-from rocketrt.backlight import TYPES_ZH, BestShot, Target, analyze, level_of  # noqa: E402
+from rocketrt.backlight import LEVELS, TYPES_ZH, BestShot, Target, analyze, level_of  # noqa: E402
 
 FFMPEG = str(Path(sys.executable).parent / "ffmpeg")
 FPS = 25
@@ -54,8 +54,11 @@ TW, TH, BAR, HEAD = 480, 270, 26, 50          # tile size: set from --tile-w in 
 CROSS = (255, 0, 255)                          # BGR magenta: the cross over a picture that is not judged
 # what each tile shows is smoothed as rocketrt.backlight.ChannelJudge / BestShot do (every frame judged and timed;
 # the smoothing only changes what is displayed): backlight score time constant 0.4 s with a +-0.05 hysteresis band,
-# quality for the "best" badge about 2 s, and the badge moves only when another tile is one point better
-SM_TAU, SM_BAND, Q_TAU, BADGE_MARGIN = 0.4, 0.05, 2.0, 0.1
+# a new "backlit" shown only after the score held above the band for SM_ON_AFTER s (ChannelJudge on_after=3: 3
+# judgements at every=5, 25 fps; back to not backlit at once), the normal / slight colour boundary 0.2 with a +-0.1
+# band (ChannelJudge level_band), quality for the "best" badge about 2 s, and the badge moves only when another tile
+# is one point better
+SM_TAU, SM_BAND, SM_ON_AFTER, LEVEL_BAND, Q_TAU, BADGE_MARGIN = 0.4, 0.05, 0.4, 0.1, 2.0, 0.1
 Res = collections.namedtuple("Res", "score conf level cue quality issue issue_zh dark")
 # quality view (画质判别): tile frame colour by the smoothed 0-10 quality
 QCOL = {0: (70, 200, 70), 1: (0, 210, 240), 2: (0, 130, 255), 3: (40, 40, 235)}       # BGR: green yellow orange red
@@ -241,6 +244,7 @@ def main():
     cnts = np.zeros(len(page))
     qema = [None] * len(page)                  # smoothed quality per tile (ChannelJudge.quality): shown + badge
     sema, son, seen = [None] * len(page), [None] * len(page), [None] * len(page)   # smoothed score, state, last src/t
+    spend, slvl = [None] * len(page), [None] * len(page)   # time a new "backlit" has held; shown level
     sm_a, q_a = 1 - np.exp(-1 / (FPS * SM_TAU)), 1 - np.exp(-1 / (FPS * Q_TAU))
     pick = BestShot(BADGE_MARGIN)
     t_start = time.time()
@@ -279,19 +283,32 @@ def main():
                 x0, y0, x1, y1 = (np.array(sb[0].box) * s).astype(int)
                 cv2.rectangle(tile, (x0, y0), (x1, y1), (255, 220, 0), max(1, u(1)))
             if seen[i] is None or seen[i][0] != src or abs(src_t - seen[i][1]) > 0.5:   # new segment: start fresh
-                sema[i] = son[i] = qema[i] = None
+                sema[i] = son[i] = qema[i] = spend[i] = slvl[i] = None
             seen[i] = (src, src_t)
             lv = 0
             if res:
                 sema[i] = res.score if sema[i] is None else sema[i] + sm_a * (res.score - sema[i])
-                son[i] = (sema[i] >= 0.5 if son[i] is None else True if sema[i] >= 0.5 + SM_BAND
-                          else False if sema[i] < 0.5 - SM_BAND else son[i])
+                if son[i] is None:
+                    son[i] = sema[i] >= 0.5
+                elif sema[i] >= 0.5 + SM_BAND:
+                    if not son[i]:
+                        spend[i] = 0.0 if spend[i] is None else spend[i] + 1.0 / FPS
+                        son[i] = spend[i] >= SM_ON_AFTER - 1e-9
+                elif sema[i] < 0.5 - SM_BAND:
+                    son[i] = False
+                if son[i] or sema[i] < 0.5 + SM_BAND:
+                    spend[i] = None
                 slv = level_of(sema[i])[0]
                 lv = max(2, slv) if son[i] else min(1, slv)
+                if slvl[i] is not None and lv < 2 and slvl[i] < 2 and lv != slvl[i]:
+                    b = LEVELS[0][0]               # normal / slight boundary: moves only LEVEL_BAND past it
+                    if not ((lv > slvl[i] and sema[i] >= b + LEVEL_BAND) or (lv < slvl[i] and sema[i] < b - LEVEL_BAND)):
+                        lv = slvl[i]
+                slvl[i] = lv
                 qema[i] = (None if res.quality is None else res.quality if qema[i] is None
                            else qema[i] + q_a * (res.quality - qema[i]))
             else:
-                sema[i] = son[i] = qema[i] = None
+                sema[i] = son[i] = qema[i] = spend[i] = slvl[i] = None
             placed.append((i, c0, r0, tile, title + (" · 正常光照" if title in normal else ""), res, lv, ms, bool(sb)))
         where = {p[0]: p for p in placed}
         bi = pick.update([qema[i] if i in where else None for i in range(len(page))])

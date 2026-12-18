@@ -44,6 +44,8 @@ that flame is lit by the object itself (own_lit: never backlit -- no shot is bac
            the body is no light source)
   subject_warm  the same in a warm-coloured sky (sunrise / sunset glow), which need not be bright: a body darker and
            cooler than that sky
+  subject_twi  a clearly dark body (silhouette, no lit side) against a deep-blue / blue-violet twilight sky: coloured,
+           not bright (sun below the horizon), not yet night
   glare  a part of the sky washed out near-white (not bluish) and the object darker than the sky around it
 Backlight and a dark subject are separate (client 2026-12-14: a dark rocket in a dull grey overcast sky "is not
 backlight, but the subject is darker than its surroundings, so the picture is poor"): without a bright or warm-glowing
@@ -256,9 +258,10 @@ class QualityVerdict:
         return SKIP_ZH.get(self.skip, "") if self.skip else ""
 
 
-def _bl_verdict(score, on, cue, dark):
-    lv = level_of(score)[0]
-    lv = max(2, lv) if on else min(1, lv)            # the level agrees with the yes/no (smoothed state)
+def _bl_verdict(score, on, cue, dark, lv=None):
+    if lv is None:
+        lv = level_of(score)[0]
+        lv = max(2, lv) if on else min(1, lv)        # the level agrees with the yes/no (smoothed state)
     typ = cue if lv >= 1 else None
     return BacklightVerdict(judged=True, backlit=bool(on), score=float(score), level=lv, level_name=LEVELS[lv][2],
                             type=typ, type_zh=TYPES_ZH.get(typ, "") if typ else "", dark=dark)
@@ -776,10 +779,18 @@ DARK_REL = 0.86
 # (sky_ref): 2026-12-17, Soyuz-2.1b Ionosfera-M -- a lit grey body in front of a bright sunlit cumulus in a blue sky,
 # 5 false "subject" frames -> 0; nothing else changed on any development set
 BLUE_REF_MIN = 0.2
+# twilight silhouette (subject_twi): body / sky at most TWI_REL; sky V (75th percentile around the box) between
+# TWI_SKY_LO (darker = night, the flame is the only light) and TWI_SKY_HI (brighter = daytime blue sky)
+TWI_REL, TWI_SKY_LO, TWI_SKY_HI = 0.6, 40.0, 150.0
+# clipped share of the background for the sun rules: threshold 0.7 %, ramp half-width 0.002 (was 0.004: the ramp then
+# reached below 0 %, so a few clipped pixels -- a sunlit cloud edge, flame specks at night -- already gave 0.25, the
+# "slight" level). 2026-12-17: the yes/no cannot change (same threshold); of the frames this takes out of the slight
+# level, AI labellers saw no light on 94 % (the base rate of the whole set) -- it was noise
+SUN_SAT, SUN_SAT_HW = 0.007, 0.002
 RULES = {
-    "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004),  # soft picture + clipped light source
+    "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", SUN_SAT, SUN_SAT_HW),  # soft picture + clipped light
               ("bg_blob_round", ">=", 0.2, 0.05)],                             # that is a compact blob, not ragged clouds
-    "sun_glare": [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", 0.007, 0.004),  # or ragged glare of a low sun:
+    "sun_glare": [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", SUN_SAT, SUN_SAT_HW),  # or ragged glare of a low sun:
                   ("bg_halo_warm", ">=", 0.0, 0.015)],                          # in a warm / white sky, not in blue sky
     "sky":   [("bg_sat", ">=", 0.15, 0.05)],                                  # >= 15 % of the background clipped white
     "glow":  [("p1", "<=", 54.0, 10.0), ("bright", "<=", 0.137, 0.05),       # dark object / ground under a glowing,
@@ -817,6 +828,15 @@ RULES = {
                      ("sky_rb", ">=", 40.0, 8.0), ("sky_sat", ">=", 0.35, 0.05),
                      ("lit_frac", "<=", 0.12, 0.04), ("obj_warm", "<=", 0.0, 5.0), ("obj_npx", ">=", 30.0, 7.5),
                      ("own_lit", "<=", 0.5, 0.01)],
+    # a dark body against a deep-blue / blue-violet twilight sky (sun below the horizon: the sky is the light behind
+    # the rocket; user 2026-12-16 / 12-17: a dark body in a deep-blue or purple dawn sky is backlit, client 2026-12-10:
+    # in a blue sky the body shows the light). Only a twilight sky (not bright: a daytime blue sky stays with subject,
+    # whose bright-sky and cool-body conditions keep front-lit dark paint out) that still has clear colour (not night),
+    # a clearly dark body (silhouette) with no lit side; the own flame may light the picture (dark picture at twilight).
+    "subject_twi": [("obj_rel", "<=", TWI_REL, 0.03), ("sky_frac", ">=", 0.35, 0.1),
+                    ("sky_v", ">=", TWI_SKY_LO, 10.0), ("sky_v", "<=", TWI_SKY_HI, 10.0),
+                    ("sky_rb", "<=", -30.0, 8.0), ("sky_sat", ">=", 0.35, 0.05),
+                    ("lit_frac", "<=", 0.01, 0.004), ("obj_npx", ">=", 30.0, 7.5)],
     # veiling glare of a strong light (sun just outside the frame, lens flare): a part of the sky washed out near-white
     # and the object darker than the sky right around it (client group 2026-12-12; sky-only ratings: fires on none of
     # the 106 shots rated not backlit)
@@ -839,7 +859,7 @@ RULES = {
     "glint": [("glint", ">=", 60.0, 20.0)],                                   # sun glitter on water
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
-            "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光", "subject_dark": "机身背光", "subject_warm": "机身背光",
+            "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光", "subject_dark": "机身背光", "subject_warm": "机身背光", "subject_twi": "机身背光",
             "sun_glare": "太阳/强光源", "glare": "大片强光/光晕"}
 
 
@@ -1128,6 +1148,10 @@ class ChannelJudge:
     judgements per second) -- it ranks the cameras (BestShot).
     Replayed on every frame of the demo (2026-12-15): verdict flips 14.6 per channel-minute judging every frame
     alone, 2.4 with the smoothing alone, 1.6 with smoothing + band; agreement with the rubric labels 90.9 -> 91.1 %.
+    2026-12-17 (tools/regress_backlight.py, 190 development clips, ~6 judgements per second): a new "backlit" is shown
+    only after it held on_after judgements in a row (back to not backlit at once: no extra false alarms when the
+    rocket leaves the light), and the shown level crosses the normal / slight boundary 0.2 only level_band past it
+    (the colour no longer flickers there; the yes/no is not affected by it).
 
         judge = ChannelJudge(every=5)
         for frame, boxes in channel:
@@ -1135,14 +1159,18 @@ class ChannelJudge:
     """
 
     def __init__(self, every=5, alpha=0.4, thr=0.5, width=None, box_format="xyxy", offset=0, min_box_frac=None,
-                 rgb=None, band=0.05, q_alpha=0.1):
+                 rgb=None, band=0.05, q_alpha=0.1, on_after=3, level_band=0.1):
         """offset: with many channels in one process, give channel i offset=i so that their judged frames are
         spread over the `every` frames and the CPU load stays even (the first call always judges).
         min_box_frac: negative-list size threshold for this channel (None = MIN_BOX_FRAC). band: hysteresis around thr
-        (0 = plain threshold). q_alpha: smoothing of the quality per judgement (1 = none)."""
+        (0 = plain threshold). q_alpha: smoothing of the quality per judgement (1 = none). on_after: judgements in a
+        row a new "backlit" must hold before it is shown (1 = at once; turning back is always at once). level_band:
+        hysteresis of the shown level around the normal / slight boundary 0.2 (0 = none)."""
         self.every, self.alpha, self.thr, self.width, self.box_format = every, alpha, thr, width, box_format
         self.min_box_frac, self.rgb, self.band, self.q_alpha = min_box_frac, rgb, band, q_alpha
+        self.on_after, self.level_band = on_after, level_band
         self.n, self.ema, self.last, self.on = offset % every, None, None, None
+        self.pending, self.lv = 0, None  # judgements a new "backlit" has held so far; the shown level
         self.quality = None              # smoothed subject quality (0..1), None while the object has no box
 
     def update(self, img_bgr, boxes=None):
@@ -1150,28 +1178,43 @@ class ChannelJudge:
         The smoothed subject quality is in .quality. A picture on the negative list (no box, box too small) gives
         (None, None, result with judged False) and restarts the smoothing."""
         if self.last is None or self.n % self.every == 0:
-            r = analyze(img_bgr, targets_from_boxes(boxes, img_bgr.shape, self.box_format), width=self.width,
-                        min_box_frac=self.min_box_frac, rgb=self.rgb)
-            if not r.judged:
-                self.ema, self.quality, self.last, self.on = None, None, r, None
-                self.n += 1
-                return None, None, r
-            self.ema = r.score if self.ema is None else (1 - self.alpha) * self.ema + self.alpha * r.score
-            if self.on is None:
-                self.on = self.ema >= self.thr
-            elif self.ema >= self.thr + self.band:
-                self.on = True
-            elif self.ema < self.thr - self.band:
-                self.on = False
-            if r.quality is None:
-                self.quality = None
-            else:
-                self.quality = r.quality if self.quality is None else (1 - self.q_alpha) * self.quality + self.q_alpha * r.quality
-            self.last = r
+            self.feed(analyze(img_bgr, targets_from_boxes(boxes, img_bgr.shape, self.box_format), width=self.width,
+                              min_box_frac=self.min_box_frac, rgb=self.rgb))
         self.n += 1
         if self.ema is None:                 # last judged picture was on the negative list
             return None, None, self.last
         return self.on, self.ema, self.last
+
+    def feed(self, r):
+        """Advance the smoothing by one judged picture's result r (a Backlight): what update() does after analyze().
+        Replays of logged results (tools/regress_backlight.py) call it directly."""
+        if not r.judged:
+            self.ema, self.quality, self.last, self.on, self.pending, self.lv = None, None, r, None, 0, None
+            return
+        self.ema = r.score if self.ema is None else (1 - self.alpha) * self.ema + self.alpha * r.score
+        if self.on is None:
+            self.on = self.ema >= self.thr
+        elif self.ema >= self.thr + self.band:
+            if not self.on:
+                self.pending += 1
+                if self.pending >= self.on_after:
+                    self.on = True
+        elif self.ema < self.thr - self.band:
+            self.on = False
+        if self.on or self.ema < self.thr + self.band:
+            self.pending = 0
+        lv = level_of(self.ema)[0]
+        lv = max(2, lv) if self.on else min(1, lv)
+        if self.lv is not None and self.level_band > 0 and lv < 2 and self.lv < 2 and lv != self.lv:
+            b = LEVELS[0][0]                                      # normal / slight boundary (0.2)
+            if not ((lv > self.lv and self.ema >= b + self.level_band) or (lv < self.lv and self.ema < b - self.level_band)):
+                lv = self.lv
+        self.lv = lv
+        if r.quality is None:
+            self.quality = None
+        else:
+            self.quality = r.quality if self.quality is None else (1 - self.q_alpha) * self.quality + self.q_alpha * r.quality
+        self.last = r
 
     def backlight_verdict(self):
         """逆光判别 of this channel, smoothed (state with hysteresis, smoothed degree); None before the first call"""
@@ -1179,7 +1222,7 @@ class ChannelJudge:
             return None
         if self.ema is None:
             return BacklightVerdict(judged=False, skip=self.last.skip)
-        return _bl_verdict(self.ema, self.on, self.last.cue, self.last.dark)
+        return _bl_verdict(self.ema, self.on, self.last.cue, self.last.dark, lv=self.lv)
 
     def quality_verdict(self):
         """画质判别 of this channel, smoothed quality (main issue from the last judged picture); None before the first
