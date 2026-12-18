@@ -825,6 +825,10 @@ GREY_SKY_SAT, GREY_REL = 0.10, 0.80
 # clear not backlit 50 -> 40 (Naro flight 3 pale haze 8, CRS-14, STS-114), strong and border unchanged. obj_rel (body
 # pixels only), not q_rel: a bright flame inside the box would lift q_rel (Shenzhou-24 sunrise: q_rel 1.8, obj_rel 0.95)
 BODY_LIT_REL = 1.2
+# the same for the haze rule (washed-out picture): a body brighter than the hazy sky around it (body_rel above
+# HAZE_LIT_REL) is lit from the front. 2026-12-18, development sets incl. test_web9 (3,734 sky frames): clear not
+# backlit 44 -> 41 (Tianhui-2 01 pale pink haze 2, Starlink 2-4 overcast 1), nothing else changed
+HAZE_LIT_REL = 1.1
 RULES = {
     "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", SUN_SAT, SUN_SAT_HW),  # soft picture + clipped light
               ("bg_blob_round", ">=", 0.2, 0.05),                              # that is a compact blob, not ragged clouds
@@ -897,7 +901,8 @@ RULES = {
     # recall unchanged (84 / 108, clear 21 / 21); normal-lit videos 2.9 -> 1.9 %; blind labels and guard unchanged.
     "haze":  [("p5", ">=", 130.0, 15.0), ("colour", "<=", 34.0, 8.0),
               ("bg_light", ">=", BG_LIGHT, 8.0),                                # by a strong light, not a dull haze
-              ("contrast", "<=", 5.5, 1.5)],
+              ("contrast", "<=", 5.5, 1.5),
+              ("body_rel", "<=", HAZE_LIT_REL, 0.05)],                         # and the body not lit up
     "night": [("mean", "<=", 105.0, 15.0), ("bg_blob_rel", ">=", 0.003, 0.002),  # dark frame, strong light in the
               ("peak_ratio", ">=", 2.5, 0.5), ("subj_lit", "<=", 0.5, 0.01),         # background, object not lit up,
               ("day_sky", "<=", 0.03, 0.01),    # no daylit blue sky (deep blue sky is dark in grey levels; a dark
