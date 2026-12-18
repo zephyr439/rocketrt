@@ -138,6 +138,7 @@ best = order[0]     # 按画质从高到低；没有框的画面排在最后。s
 from rocketrt.backlight import judge, judge_backlight, judge_quality
 bl, q = judge(img, box)          # 两个都要时用这个，只测量一次
 bl.backlit, bl.score          # 逆光判别：是否逆光，逆光程度 0~1
+bl.confidence                 # 把握度 0~1：有多大比例的标注员会认为这帧是逆光（程度看 score，把握看 confidence）
 bl.level_name, bl.type_zh     # 档位（顺光/正常 … 强逆光），逆光类型（太阳/强光源、雾化发白……）
 bl.dark_zh                    # "主体偏暗"或空：箭体比周围暗，属于光线问题，但不算逆光
 q.score, q.issue_zh           # 画质判别：0~10 分，不到 6 分时的主要原因
@@ -191,7 +192,7 @@ while True:
 | `is_backlit(img, boxes=None, box_format="xyxy", thr=0.5)` | `bool`；`None` = 未检测 | 主体是否逆光 |
 | `backlight_score(img, boxes=None, box_format="xyxy")` | `float`，0~1；`None` = 未检测 | 逆光程度，≥ 0.5 即判为逆光，0.5 以上按严重程度分级 |
 | `judge(img, boxes=None, box_format="xyxy")` | `(BacklightVerdict, QualityVerdict)` | 逆光判别和画质判别，两个独立的结果，一次测量 |
-| `judge_backlight(img, boxes=None, box_format="xyxy")` | `BacklightVerdict`：`backlit`、`score`、`level`、`level_name`、`type_zh`、`dark_zh`；`judged` / `skip_zh` | 只要逆光判别 |
+| `judge_backlight(img, boxes=None, box_format="xyxy")` | `BacklightVerdict`：`backlit`、`score`、`level`、`level_name`、`type_zh`、`dark_zh`、`confidence`；`judged` / `skip_zh` | 只要逆光判别 |
 | `judge_quality(img, boxes=None, box_format="xyxy")` | `QualityVerdict`：`score`（0~10）、`quality`（0~1）、`issue_zh`；`judged` / `skip_zh` | 只要画质判别 |
 | `rank_shots([(img, boxes), ...], box_format="xyxy", results=False)` | `(scores, order)` | 多路画面按画质从好到差排序；`results=True` 时再返回每一路的完整结果 |
 | `analyze(img, targets)` | `Backlight` 对象 | 完整结果，见下 |
@@ -223,6 +224,7 @@ while True:
 - `.judged`：是否做了判断；`False` 时 `.skip` / `.skip_zh` 是原因（`no_box` 无目标框，`box_small` 目标框过小），`.score`、`.level`、`.quality` 都是 `None`；
 - `.score`：逆光程度（0.5 以下等于 `.conf`，0.5 以上是分级后的严重程度）；
 - `.conf`：最强那条规则的分数，是否逆光就看它是否 ≥ 0.5；
+- `.confidence`：把握度 0~1（2026-12-18，客户要求把握度和严重程度分开）：`.conf` 换算成"有多大比例的 AI 标注员会认为这一帧是逆光（轻微及以上）"。换算表 `CONF_CAL` 在开发数据上单调拟合（3,211 帧）；用一半视频拟合，另一半每档平均差 0.07。是否逆光的门槛（`.conf` = 0.5）对应把握度约 0.42。上层想少报就设更高的把握度门槛，想多报就设低一些；`ChannelJudge` 给出的是平滑后的值；
 - `.cue`：逆光类型；
 - `.level`、`.level_name`：档位；
 - `.quality`：画质 0~1；`.issue`、`.issue_zh`：画质不到 0.6 时的主要原因（代号和中文，中文名在 `ISSUES_ZH` 里）；`.qfactors`：各项画质因素；
@@ -1322,6 +1324,7 @@ requirements.txt   依赖；run_demo.bat / demo.sh 启动脚本
 | 逆光判别 | 2026-12-10 | 新增 `is_backlit(原图, 框)`：主体是否逆光，纯 CPU 约 2.2 ms；与物体类型无关；主体位置来源可切换（客户框、任意 YOLO、本项目模型、无框）；九宫格演示视频 |
 | 逆光判别 | 2026-12-15 | 逆光和"画面差"分开：箭体后面没有亮或发暖的天空就不算逆光，阴天里的深色箭体改报"主体偏暗"（新属性 `.dark`）；新标注上误报 22% → 6%，明显逆光检出不变；"雾化发白"门槛收紧；演示重新生成 |
 | 逆光判别 | 2026-12-14 | 负面清单（无框、框长边小于画面高度 15% 不判断，返回未检测）；RGB 输入；画质加模糊判断（演示帧上 0.71 → 0.77）；演示改为 3×3，不检测的画面打叉 |
+| 逆光判别 | 2026-12-18 | 新输出"把握度" `confidence`（客户 2026-12-18 建议）：和表示严重程度的 `score` 分开，上层可以自己定门槛；判别结果不变 |
 | 逆光判别 | 2026-12-18 | 灰白天空里机身要更暗才算背光，正面受光的机身不算太阳逆光，眩光要求背景很亮：开发数据上明确不逆光误报 4.5% → 2.4%，屏幕显示 36 → 12 帧，强逆光不变（2.4.15 节；未经盲测） |
 | 逆光判别 | 2026-12-17 | 盲测 `test_web8`（30 次发射，533 帧）：第 9、10 轮和上一版逐帧相同，明确不逆光误报 1.1%，强逆光 2/2，屏幕颜色变化每分钟 7.2 → 5.0 次（2.4.14 节） |
 | 逆光判别 | 2026-12-17 | 回归检查工具；"轻微"档去掉太阳规则的噪声（没有光源却显示黄色 19% → 8%），显示更稳（颜色变化每分钟 9.1 → 5.7 次）；是否逆光逐帧不变（2.4.13 节） |

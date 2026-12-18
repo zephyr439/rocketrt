@@ -140,6 +140,20 @@ MIN_BOX_FRAC = 0.15
 SKIP_ZH = {"no_box": "无目标框，未检测", "box_small": "目标框过小，未检测"}
 
 
+# confidence (把握度, client 2026-12-18: give a confidence besides the severity so the business layer can set its own
+# cut-off): the strongest rule's confidence mapped to the share of AI labellers (not humans) who call such a frame
+# backlit (light >= 1, slight or more). Monotone (isotonic) fit on the development sets, 3,211 sky frames incl.
+# test_web5-8; fitted on half of the videos, the other half deviates by 0.07 on average per band. The yes/no threshold
+# (rule confidence 0.5) sits at about 0.42. Unlike score, it does not grow with severity: a sure but mild backlight
+# and a blinding one both read high.
+CONF_CAL = ((0.0, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0), (0.06, 0.11, 0.18, 0.27, 0.42, 0.47, 0.57, 0.69, 0.86))
+
+
+def confidence_of(conf):
+    """0..1: share of labellers who would call a frame with this rule confidence backlit (CONF_CAL)"""
+    return None if conf is None else float(np.interp(conf, CONF_CAL[0], CONF_CAL[1]))
+
+
 def level_of(score):
     """Graded backlight: 0 normal (< 0.2), 1 slight / side backlight (0.2-0.5), 2 backlit (0.5-0.9), 3 strongly backlit
     (>= 0.9). Levels 2-3 are what is_backlit() reports as True."""
@@ -200,11 +214,16 @@ class Backlight:
     def is_backlit(self, thr=0.5):
         return None if not self.judged else self.score >= thr
 
+    @property
+    def confidence(self):
+        """0..1 把握度: share of labellers who would call this frame backlit (CONF_CAL); None when not judged"""
+        return None if not self.judged else confidence_of(self.conf)
+
     def backlight_verdict(self):
         """the backlight judgement alone (逆光判别), see BacklightVerdict"""
         if not self.judged:
             return BacklightVerdict(judged=False, skip=self.skip)
-        return _bl_verdict(self.score, self.score >= 0.5, self.cue, self.dark)
+        return _bl_verdict(self.score, self.score >= 0.5, self.cue, self.dark, confidence=self.confidence)
 
     def quality_verdict(self):
         """the picture-quality judgement alone (画质判别), see QualityVerdict"""
@@ -229,6 +248,8 @@ class BacklightVerdict:
     type: str = None             # strongest rule (RULES key) from level 1 on, else None
     type_zh: str = ""
     dark: float = None           # 0..1, >= 0.5: 主体偏暗
+    confidence: float = None     # 0..1 把握度: share of labellers who would call it backlit (CONF_CAL; smoothed in
+                                 # ChannelJudge). score says how strong, confidence how sure
 
     @property
     def dark_flag(self):
@@ -259,13 +280,13 @@ class QualityVerdict:
         return SKIP_ZH.get(self.skip, "") if self.skip else ""
 
 
-def _bl_verdict(score, on, cue, dark, lv=None):
+def _bl_verdict(score, on, cue, dark, lv=None, confidence=None):
     if lv is None:
         lv = level_of(score)[0]
         lv = max(2, lv) if on else min(1, lv)        # the level agrees with the yes/no (smoothed state)
     typ = cue if lv >= 1 else None
     return BacklightVerdict(judged=True, backlit=bool(on), score=float(score), level=lv, level_name=LEVELS[lv][2],
-                            type=typ, type_zh=TYPES_ZH.get(typ, "") if typ else "", dark=dark)
+                            type=typ, type_zh=TYPES_ZH.get(typ, "") if typ else "", dark=dark, confidence=confidence)
 
 
 def _q_verdict(q, issue, factors):
@@ -1197,6 +1218,7 @@ class ChannelJudge:
         self.on_after, self.level_band = on_after, level_band
         self.n, self.ema, self.last, self.on = offset % every, None, None, None
         self.pending, self.lv = 0, None  # judgements a new "backlit" has held so far; the shown level
+        self.cema = None                 # smoothed rule confidence (for the verdict's confidence)
         self.quality = None              # smoothed subject quality (0..1), None while the object has no box
 
     def update(self, img_bgr, boxes=None):
@@ -1216,8 +1238,10 @@ class ChannelJudge:
         Replays of logged results (tools/regress_backlight.py) call it directly."""
         if not r.judged:
             self.ema, self.quality, self.last, self.on, self.pending, self.lv = None, None, r, None, 0, None
+            self.cema = None
             return
         self.ema = r.score if self.ema is None else (1 - self.alpha) * self.ema + self.alpha * r.score
+        self.cema = r.conf if self.cema is None else (1 - self.alpha) * self.cema + self.alpha * r.conf
         if self.on is None:
             self.on = self.ema >= self.thr
         elif self.ema >= self.thr + self.band:
@@ -1248,7 +1272,8 @@ class ChannelJudge:
             return None
         if self.ema is None:
             return BacklightVerdict(judged=False, skip=self.last.skip)
-        return _bl_verdict(self.ema, self.on, self.last.cue, self.last.dark, lv=self.lv)
+        return _bl_verdict(self.ema, self.on, self.last.cue, self.last.dark, lv=self.lv,
+                           confidence=confidence_of(self.cema))
 
     def quality_verdict(self):
         """画质判别 of this channel, smoothed quality (main issue from the last judged picture); None before the first
