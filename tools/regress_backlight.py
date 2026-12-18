@@ -40,12 +40,12 @@ from eval_clear_cases import category, per_rater, vote  # noqa: E402
 
 B = ROOT / "outputs/backlight"
 LABEL_SETS = {"rubric_labels": B / "rubric_labels", "dev5": B / "dev5", "dev6": B / "dev6", "w5": B / "blind56/w5",
-              "w6": B / "blind56/w6", "w7": B / "blind7/w7", "w8": B / "blind8/w8", "w9": B / "blind9/w9"}
+              "w6": B / "blind56/w6", "w7": B / "blind7/w7", "w8": B / "blind8/w8", "w9": B / "blind9/w9", "w10": B / "blind10/w10"}
 CLIP_DIRS = {"dev5": "bl_dev5_clips", "dev6": "bl_dev6_clips", "w5": "test_web5_clips", "w6": "test_web6_clips",
-             "w7": "test_web7_clips", "w8": "test_web8_clips", "w9": "test_web9_clips"}
+             "w7": "test_web7_clips", "w8": "test_web8_clips", "w9": "test_web9_clips", "w10": "test_web10_clips"}
 TRACKLOGS = {"bl_dev5_clips": B / "dev5/tracklogs", "bl_dev6_clips": B / "dev6/tracklogs",
              "test_web5_clips": B / "blind56/tracklogs5", "test_web6_clips": B / "blind56/tracklogs6",
-             "test_web7_clips": B / "blind7/tracklogs", "test_web8_clips": B / "blind8/tracklogs", "test_web9_clips": B / "blind9/tracklogs"}
+             "test_web7_clips": B / "blind7/tracklogs", "test_web8_clips": B / "blind8/tracklogs", "test_web9_clips": B / "blind9/tracklogs", "test_web10_clips": B / "blind10/tracklogs"}
 # night clips: dark sky, the only strong light is the rocket's own flame (and the moon) -> the shown level should stay
 # green (client: the own flame is never backlight). Looked at 2026-12-17. Not included: test_web7 Soyuz VS15 / VS16
 # "nightflame" -- Arianespace's 3-D flight animation, not camera footage (they slipped into test_web7).
