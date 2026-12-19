@@ -185,6 +185,8 @@ def main():
     ap.add_argument("--boxes", default="")
     ap.add_argument("--head", default="")
     ap.add_argument("--keep-order", action="store_true")
+    ap.add_argument("--no-score", action="store_true",
+                    help="badge shows the level only (the smoothed score can sit just under 0.5 while the hysteresis still shows backlit)")
     a = ap.parse_args()
     global TW, TH, BAR, FILLED
     if a.boxes:
@@ -346,7 +348,7 @@ def main():
                     scol = (200, 200, 200)
                 elif view == "backlight":
                     typ = TYPES_ZH.get(res.cue, res.cue) if lv >= 1 else ""
-                    main = f"{LEVEL_ZH[lv]} {sema[i]:.2f} {typ}"
+                    main = f"{LEVEL_ZH[lv]} {typ}" if a.no_score else f"{LEVEL_ZH[lv]} {sema[i]:.2f} {typ}"
                     side = "主体偏暗" if (res.dark or 0) >= 0.5 else ""
                     mcol, scol = LEVEL_COL[lv][::-1], (255, 170, 120)
                 else:                                  # both, as before
