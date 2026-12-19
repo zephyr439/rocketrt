@@ -925,12 +925,10 @@ BODY_LIT_REL = 1.2
 # HAZE_LIT_REL) is lit from the front. 2026-12-18, development sets incl. test_web9 (3,734 sky frames): clear not
 # backlit 44 -> 41 (Tianhui-2 01 pale pink haze 2, Starlink 2-4 overcast 1), nothing else changed
 HAZE_LIT_REL = 1.1
-# glare: the body clearly darker than the sky right around it (q_rel, was 0.9). 2026-12-19 exposure test (round 19):
-# a front-lit scene filmed half a stop too bright washes white cloud / overcast out to near-white and a lit body sits
-# just under the sky's level; under veiling glare of a real light the body stays far darker. Development data as
-# recorded: clearly not backlit 58 -> 56, dim 129 -> 128, no clearly backlit frame lost; exposure x1.4: clearly not
-# backlit 208 -> 167 (README 2.4.24).
-GLARE_REL = 0.8
+# glare: the body darker than the sky right around it (q_rel). Round 19 (2026-12-19) tried 0.8 against over-exposed
+# front-lit scenes (exposure x1.4 false alarms 8.7 -> 7.0 %, as recorded 58 -> 56); the blind test on test_web13 then
+# lost a clearly backlit frame (Titan IV A-20 sun transit, q_rel 0.898) -> back to 0.9 (README 2.4.25).
+GLARE_REL = 0.9
 RULES = {
     "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", SUN_SAT, SUN_SAT_HW),  # soft picture + clipped light
               ("bg_blob_round", ">=", 0.2, 0.05),                              # that is a compact blob, not ragged clouds
