@@ -925,6 +925,12 @@ BODY_LIT_REL = 1.2
 # HAZE_LIT_REL) is lit from the front. 2026-12-18, development sets incl. test_web9 (3,734 sky frames): clear not
 # backlit 44 -> 41 (Tianhui-2 01 pale pink haze 2, Starlink 2-4 overcast 1), nothing else changed
 HAZE_LIT_REL = 1.1
+# glare: the body clearly darker than the sky right around it (q_rel, was 0.9). 2026-12-19 exposure test (round 19):
+# a front-lit scene filmed half a stop too bright washes white cloud / overcast out to near-white and a lit body sits
+# just under the sky's level; under veiling glare of a real light the body stays far darker. Development data as
+# recorded: clearly not backlit 58 -> 56, dim 129 -> 128, no clearly backlit frame lost; exposure x1.4: clearly not
+# backlit 208 -> 167 (README 2.4.24).
+GLARE_REL = 0.8
 RULES = {
     "sun":   [("contrast", "<=", 40.0, 10.0), ("bg_sat", ">=", SUN_SAT, SUN_SAT_HW),  # soft picture + clipped light
               ("bg_blob_round", ">=", 0.2, 0.05),                              # that is a compact blob, not ragged clouds
@@ -987,7 +993,7 @@ RULES = {
     # the 106 shots rated not backlit)
     # 2026-12-18: and a bright background (veiling glare of a strong light; a dull white overcast or a pale sky with a
     # darker body is not): development sets, clear not backlit 40 -> 37, dim not backlit 106 -> 104, one border frame
-    "glare": [("glare_white", ">=", 0.1, 0.03), ("q_rel", "<=", 0.9, 0.05), ("bg_light", ">=", 215.0, 5.0)],
+    "glare": [("glare_white", ">=", 0.1, 0.03), ("q_rel", "<=", GLARE_REL, 0.05), ("bg_light", ">=", 215.0, 5.0)],
     # washed out: lifted blacks, little colour (34, was 42 -- 2026-12-15: pale blue / pale cloudy skies with a lit body
     # sat right on the old limit; rubric labels 7.4 -> 6.0 % false alarms, normal-lit videos 4.2 -> 2.9 %, no labelled
     # backlight lost)

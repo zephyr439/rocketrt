@@ -14,9 +14,13 @@ development data since, sets w8 .. w12 and p1 = still photos with the collector'
           labelled frames
   demo    the sky demo's judged frames (outputs/backlight/sky_demo/wall_*.jsonl, 30,689 frames)
   tune    normal-lit videos, the old blind labels (B / N / S), the guard videos (tools/backlight_tune_eval.py --sky)
+  exposure the labelled sky frames again with the exposure changed in linear light (sRGB ~ gamma 2.2) by x0.7 and x1.4
+          (about half a stop down / up; darker keeps saturated pixels saturated -- the sun stays clipped). A camera may
+          expose the same scene that much differently; labels as recorded (a much brighter sky may read paler to a
+          person, so read the x1.4 false alarms as a stress test, not as accuracy)
 
 usage:
-  regress_backlight.py snapshot [--module rocketrt/backlight.py] --out snap.pkl [--suites labels,clips,demo,tune] [--only w8]
+  regress_backlight.py snapshot [--module rocketrt/backlight.py] --out snap.pkl [--suites labels,clips,demo,tune,exposure] [--only w8]
   regress_backlight.py compare base.pkl new.pkl [--speed] [--list 12] [--only w8]
 """
 import argparse
@@ -142,6 +146,31 @@ def job_demo(a):
     return "demo", out
 
 
+EXPO_GAINS = (0.7, 1.4)
+_LIN = ((np.arange(256) / 255.0) ** 2.2).astype(np.float32)
+EXPO_LUT = {g: (np.clip(_LIN * g, 0, 1) ** (1 / 2.2) * 255 + 0.5).astype(np.uint8) for g in EXPO_GAINS}
+
+
+def exposed(im, g):
+    """the picture with the exposure changed by g in linear light; darker keeps saturated pixels (>= 250) saturated"""
+    x = EXPO_LUT[g][im]
+    return np.where(im >= 250, im, x) if g < 1 else x
+
+
+def job_exposure(a):
+    mp, items = a
+    M = _mod(mp)
+    out = {}
+    for key, it in items:
+        im = cv2.imread(it["path"])
+        if max(it["box"][2] - it["box"][0], it["box"][3] - it["box"][1]) < MIN_FRAC * im.shape[0]:
+            continue
+        out[key] = dict(set=it["set"], video=it["video"], cat=it["cat"],
+                        res={g: _res(M.analyze(exposed(im, g), [M.Target(box=it["box"])], min_box_frac=0))
+                             for g in EXPO_GAINS})
+    return "exposure", out
+
+
 def job_tune(a):
     mp, name = a
     from backlight_tune_eval import run, sky_keep
@@ -201,9 +230,12 @@ def snapshot(a):
         jobs += [(job_demo, (mp, s, rs)) for s, rs in by.items()]
     if "tune" in suites:
         jobs += [(job_tune, (mp, n)) for n in ("guard", "normal", "labels")]
+    if "exposure" in suites:
+        items = label_items(only)
+        jobs += [(job_exposure, (mp, items[j::24])) for j in range(24)]
     snap = {"module": mp, "source": Path(mp).read_text(), "md5": hashlib.md5(Path(mp).read_bytes()).hexdigest(),
             "date": datetime.datetime.now().isoformat(timespec="seconds"), "labels": {}, "clips": {}, "demo": {},
-            "tune": {}}
+            "tune": {}, "exposure": {}}
     t0 = time.time()
     jobs.sort(key=lambda j: j[0] is not job_tune)          # the long serial ones first
     with Pool(a.procs) as pool:
@@ -213,7 +245,7 @@ def snapshot(a):
     pickle.dump(snap, open(a.out, "wb"))
     print(f"snapshot {a.out}: module {mp} (md5 {snap['md5'][:8]}), labels {len(snap['labels'])}, clips {len(snap['clips'])}"
           f" ({sum(len(c['seq']) for c in snap['clips'].values())} sampled frames), demo {len(snap['demo'])}, tune "
-          f"{ {k: len(v) for k, v in snap['tune'].items()} }, {time.time() - t0:.0f} s")
+          f"{ {k: len(v) for k, v in snap['tune'].items()} }, exposure {len(snap['exposure'])}, {time.time() - t0:.0f} s")
 
 
 def _call(j):
@@ -319,6 +351,7 @@ def restrict(S, only):
     S["labels"] = {k: v for k, v in S["labels"].items() if v["set"] in only}
     S["clips"] = {k: v for k, v in S["clips"].items() if k.startswith(dirs)}
     S["demo"], S["tune"] = {}, {}
+    S["exposure"] = {k: v for k, v in S.get("exposure", {}).items() if v["set"] in only}
     return S
 
 
@@ -461,6 +494,21 @@ def compare(a):
                 summ.append(("old blind N false alarm", base_t[2][0], ln[0], ln[1], False))
                 summ.append(("guard hit", base_t[3][0], gb[0], gb[1], True))
 
+    # ---- exposure
+    if A.get("exposure") and Bn.get("exposure"):
+        keys = sorted(set(A["exposure"]) & set(Bn["exposure"]))
+        print(f"\n== exposure changed by x0.7 / x1.4 ({len(keys)} labelled sky frames; labels as recorded): judged backlit, base -> new")
+        for g in EXPO_GAINS:
+            on = lambda S, k: S["exposure"][k]["res"][g] is not None and S["exposure"][k]["res"][g][0] >= 0.5
+            for c in CATN:
+                ks = [k for k in keys if A["exposure"][k]["cat"] == c]
+                if not ks:
+                    continue
+                na, nb = sum(on(A, k) for k in ks), sum(on(Bn, k) for k in ks)
+                print(f"  x{g} {c:9s} n {len(ks):5d}   {na:4d} {pct(na, len(ks))}  ->  {nb:4d} {pct(nb, len(ks))}")
+                if c in ("strong", "clear_no", "dim_no"):
+                    summ.append((f"x{g} {c} {'hit' if WANT[c] else 'false alarm'}", na, nb, len(ks), WANT[c]))
+
     if a.speed:
         speed(A, Bn)
 
@@ -503,7 +551,7 @@ def main():
     s = sp.add_parser("snapshot")
     s.add_argument("--module", default=str(ROOT / "rocketrt/backlight.py"))
     s.add_argument("--out", required=True)
-    s.add_argument("--suites", default="labels,clips,demo,tune")
+    s.add_argument("--suites", default="labels,clips,demo,tune,exposure")
     s.add_argument("--procs", type=int, default=12)
     s.add_argument("--only", default="", help="only these label sets and their clips, e.g. w8")
     c = sp.add_parser("compare")
