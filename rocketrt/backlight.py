@@ -510,6 +510,54 @@ def _subject(levels, box, rgb=False):
     return f
 
 
+
+# 2026-12-19 (photo_set1 blind test): a low sun right beside a large box (landing first stage in close-up) was taken
+# for the object's own flame because it sat in the lower half of the box, the flame side. The exhaust is under the
+# body or a streak along its axis, from the bottom edge down; a compact, round clipped blob beside the box (centroid
+# outside its width and inside its height: next to the body, not below it) that lies wholly inside the picture (a
+# plume runs out of the frame) is a light source. SUN_FILL: share of its bounding box it fills; SUN_ELONG: long /
+# short axis at most; SUN_BELOW: how far (box heights) it may reach under the box bottom; SUN_EDGE: margin (picture
+# widths) to the picture edge inside black bars. Development data: no labelled frame changed (round 18, README 2.4.23).
+SUN_FILL, SUN_ELONG, SUN_BELOW, SUN_EDGE = 0.5, 2.0, 0.1, 0.04
+
+
+def _beside(stl, d, c, bw, bh):
+    """blob centroid outside the box's width and inside its height, and the blob not reaching more than SUN_BELOW box
+    heights under the box bottom (the exhaust zone)"""
+    return abs(d[0]) > bw / 2 and abs(d[1]) <= bh / 2 and stl[1] + stl[3] <= c[1] + bh / 2 + SUN_BELOW * bh
+
+
+def _active(g, dark=30):
+    """picture area inside black letterbox / pillarbox bars: (x0, y0, x1, y1), end exclusive"""
+    rows, cols = g.max(axis=1), g.max(axis=0)
+    y0, y1, x0, x1 = 0, len(rows), 0, len(cols)
+    while y0 < y1 - 1 and rows[y0] < dark:
+        y0 += 1
+    while y1 - 1 > y0 and rows[y1 - 1] < dark:
+        y1 -= 1
+    while x0 < x1 - 1 and cols[x0] < dark:
+        x0 += 1
+    while x1 - 1 > x0 and cols[x1 - 1] < dark:
+        x1 -= 1
+    return x0, y0, x1, y1
+
+
+def _compact(lab, st, l, act):
+    """clipped region l is a compact round blob (sun disc) lying wholly inside the picture area act"""
+    x, y, bw, bh = st[l, :4]
+    a = st[l, cv2.CC_STAT_AREA]
+    if a < 12 or a < SUN_FILL * bw * bh:
+        return False
+    e = SUN_EDGE * lab.shape[1]                    # soft picture edges (old video, vignetting) count as the edge
+    if x <= act[0] + e or y <= act[1] + e or x + bw >= act[2] - e or y + bh >= act[3] - e:
+        return False                               # runs out of the picture: an exhaust plume, not a disc in the sky
+    mo = cv2.moments((lab[y:y + bh, x:x + bw] == l).view(np.uint8), binaryImage=True)
+    c20, c02, c11 = mo["mu20"], mo["mu02"], mo["mu11"]
+    r = np.sqrt(((c20 - c02) / 2) ** 2 + c11 ** 2)
+    lo, hi = (c20 + c02) / 2 - r, (c20 + c02) / 2 + r
+    return hi <= SUN_ELONG ** 2 * max(lo, 1e-6)
+
+
 def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
     """All features the rules use (plus a few object-centred ones for inspection). targets: Target list, Det list
     or None. attached="auto": with plain boxes (no "attached" region given), clipped regions touching the object box
@@ -615,19 +663,23 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
                     u = None
                 axes.append((c, u, max(bw, bh) / 2, max(2.0, min(bw, bh) / 2), max(1.0, bw * bh), bw, bh))
             own_tail = 0
+            act = _active(g)
             for l in touch[touch > 0]:
                 a = st0[l, cv2.CC_STAT_AREA]
                 tail_side = False
+                sunlike = _compact(lab0, st0, l, act)
                 for c, u, hl, hw, ab, bw_, bh_ in axes:
                     # day and night: the object's own flame is never backlight (client 2026-12-11: no shot is backlit
                     # at ignition; earlier this was daylight-only)
                     d = cen0[l] - c
                     if u is not None and a <= ATTACH_TAIL_MAX * ab:
                         along, across = float(d @ u), abs(float(d[0] * u[1] - d[1] * u[0]))
-                        tail_side |= along >= 0.8 * hl and across <= max(3.0 * hw, 0.6 * hl)
+                        tail_side |= (along >= 0.8 * hl and across <= max(3.0 * hw, 0.6 * hl)
+                                      and not (sunlike and _beside(st0[l], d, c, bw_, bh_)))   # round blob beside the body: sun
                     if SKY_ONLY and a <= ATTACH_ELONG_MAX * ab and max(bw_, bh_) < PLUME_ASPECT * min(bw_, bh_):
                         tail_side |= (d[1] >= PLUME_DOWN * hl
-                                      and not (abs(d[0]) <= bw_ / 2 and abs(d[1]) <= bh_ / 2))
+                                      and not (abs(d[0]) <= bw_ / 2 and abs(d[1]) <= bh_ / 2)
+                                      and not (sunlike and _beside(st0[l], d, c, bw_, bh_)))
                     if SKY_ONLY and u is None and bw_ >= SIDE_FLAME_WIDE * bh_ and a <= ATTACH_ELONG_MAX * ab:
                         tail_side |= abs(float(d[0])) >= 0.8 * hl and abs(float(d[1])) <= max(3.0 * hw, 0.6 * hl)
                 if tail_side:
