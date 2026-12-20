@@ -86,6 +86,11 @@ ATTACH_TAIL_MAX = 40.0
 # a picture darker than this (mean grey level) whose clipped light is that flame is lit by the object itself: what glows
 # around the object is lit by it too, so the silhouette / dark-scene rules do not apply (own_lit)
 ATTACH_TAIL_MIN_MEAN = 80.0
+# ... but not when the sky right around the object is bright (sky_v, 75th percentile of the ring around the box): a
+# flame-lit night sky never reached it on the development sets (labelled own_lit frames: sky_v <= 180, a deep blue
+# moonlit sky), a sunset sky over dark smoke / ground or a sun transit with a dark surround does (blind photo set 14:
+# Kuaizhou-11 Y8 sunrise, sun just below the rocket, sky_v 202; Starlink 12 sun transit). Round 20
+OWN_LIT_SKY_MAX = 190.0
 # sky only: a rocket's exhaust trails DOWN the picture, also when the rocket is pitched over (a near-square box, no
 # usable axis), and in such a box the clipped flame may start a little below it. A clipped region of at most
 # ATTACH_ELONG_MAX box areas whose centre lies below the box (centre at least PLUME_DOWN half box lengths lower than
@@ -877,8 +882,11 @@ def measure(img_bgr, targets=None, attached="auto", width=None, rgb=None):
     orl = f.get("obj_rel", np.nan)
     f["body_rel"] = float(orl) if orl is not None and orl == orl else 1.0
     # a dark picture whose light is the object's own exhaust / fireball (clipped, beyond its tail): what glows around
-    # the object is lit by that, not by the sky
-    f["own_lit"] = float(f["own_tail"] > 0 and f["mean"] < ATTACH_TAIL_MIN_MEAN)
+    # the object is lit by that, not by the sky -- unless the sky right around the object is bright (OWN_LIT_SKY_MAX):
+    # then the picture is dark elsewhere (smoke, ground, clouds) and the sky is daylight (round 20)
+    sv = f.get("sky_v", np.nan)
+    f["own_lit"] = float(f["own_tail"] > 0 and f["mean"] < ATTACH_TAIL_MIN_MEAN
+                         and not (sv == sv and sv >= OWN_LIT_SKY_MAX))
     return f
 
 
