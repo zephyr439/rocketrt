@@ -69,7 +69,7 @@ def main():
                 and (wins is None or any(t0 <= i / fps <= t1 for t0, t1 in wins))]
         if len(cand) > PER_CLIP:
             cand = [cand[int((j + 0.5) * len(cand) / PER_CLIP)] for j in range(PER_CLIP)]
-        s = 1920.0 / w
+        s = (1920.0 / w, 1080.0 / h) * 2             # the frame is stretched to 1920x1080: x and y scale apart (4:3 clips)
         for i in cand:
             cap.set(cv2.CAP_PROP_POS_FRAMES, i)
             ok, im = cap.read()
@@ -81,7 +81,7 @@ def main():
             p = out / "frames" / f"{sid}.jpg"
             cv2.imwrite(str(p), im, [cv2.IMWRITE_JPEG_QUALITY, 95])
             items.append({"clip": f"{clip.parent.name}/{clip.name}", "video": clip.parent.name, "frame": i,
-                          "t": round(i / fps, 3), "box": [round(v * s, 1) for v in boxes[i]], "path": str(p)})
+                          "t": round(i / fps, 3), "box": [round(v * k, 1) for v, k in zip(boxes[i], s)], "path": str(p)})
         print(f"{clip.parent.name}/{clip.name}: {len(boxes)} held frames, {len(cand)} sampled", flush=True)
     random.Random(a.seed).shuffle(items)
     font = ImageFont.truetype(next(str(f) for f in FONTS if f.exists()), 18)
