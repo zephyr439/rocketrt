@@ -46,7 +46,8 @@ that flame is lit by the object itself (own_lit: never backlit -- no shot is bac
   subject_warm  the same in a warm-coloured sky (sunrise / sunset glow), which need not be bright: a body darker and
            cooler than that sky
   subject_twi  a clearly dark body (silhouette, no lit side) against a deep-blue / blue-violet twilight sky: coloured,
-           not bright (sun below the horizon), not yet night
+           not bright (sun below the horizon), not yet night [off unless TWILIGHT_BACKLIGHT: client 2026-12-21,
+           that is low light, reported as .dark only]
   glare  a part of the sky washed out near-white (not bluish) and the object darker than the sky around it
 Backlight and a dark subject are separate (client 2026-12-14: a dark rocket in a dull grey overcast sky "is not
 backlight, but the subject is darker than its surroundings, so the picture is poor"): without a bright or warm-glowing
@@ -121,6 +122,10 @@ RAMP_SCALE = 2.0         # rule ramps: half-width x this around each threshold (
 # SKY_ONLY = False restores them for footage with ground in view.
 SKY_ONLY = True
 GROUND_RULES = ("sun_glare", "glow", "skyglow", "night", "glint")
+# A dark body against a deep-blue / blue-violet twilight sky (sun below the horizon, rule subject_twi): client
+# 2026-12-21 (君琪, on Gaofen-3 02 dawn, PIESAT dusk) -- this is low light / under-exposure, NOT backlight; it is
+# reported as 主体偏暗 (.dark) only. True restores the 2026-12-17 reading (round 9: twilight silhouette = backlight).
+TWILIGHT_BACKLIGHT = False
 SUBJ_PX = 128.0          # the object is analysed with its long side at about this many pixels (quality measures)
 # channel order of the pictures passed in: OpenCV order BGR by default; the client's product passes RGB (2026-12-14) --
 # set INPUT_RGB = True there, or pass rgb=True per call. Colour matters (deep blue sky, warm / cool object, warm halo):
@@ -1028,6 +1033,8 @@ def cues(f):
     c = {}
     for name, conds in RULES.items():
         if SKY_ONLY and name in GROUND_RULES:
+            continue
+        if name == "subject_twi" and not TWILIGHT_BACKLIGHT:
             continue
         s = 1.0
         for k, op, thr, hw in conds:
