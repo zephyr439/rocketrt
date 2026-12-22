@@ -43,8 +43,9 @@ class ShotVerdict:
         return " | ".join(p)
 
 
-def judge_shot(img, box, rgb=None, min_box_frac=None):
-    """ShotVerdict of one picture (HxWx3 uint8) and the rocket body's box (x0, y0, x1, y1) in pixels, or None"""
+def judge_shot(img, box, rgb=None, min_box_frac=None, with_cloud=True):
+    """ShotVerdict of one picture (HxWx3 uint8) and the rocket body's box (x0, y0, x1, y1) in pixels, or None.
+    with_cloud=False skips "clouds somewhere in the picture" (about 3 ms; once a second is enough), not the occlusion"""
     rgb = _bl.INPUT_RGB if rgb is None else rgb
     bl = _bl.analyze(img, _bl.targets_from_boxes([box], img.shape) if box is not None else None, min_box_frac=min_box_frac, rgb=rgb)
     bv = bl.backlight_verdict()
@@ -52,7 +53,7 @@ def judge_shot(img, box, rgb=None, min_box_frac=None):
         return ShotVerdict(bv, ImagingVerdict(judged=False, skip=bl.skip), CloudVerdict(judged=False))
     net = body_net(img, box, rgb)
     return ShotVerdict(bv, judge_imaging(img, box, bl=bl, net=net, rgb=rgb, min_box_frac=min_box_frac),
-                       judge_cloud(img, box, rgb=rgb, min_box_frac=_bl.MIN_BOX_FRAC if min_box_frac is None else min_box_frac, net=net))
+                       judge_cloud(img, box, rgb=rgb, min_box_frac=_bl.MIN_BOX_FRAC if min_box_frac is None else min_box_frac, net=net, with_cloud=with_cloud))
 
 
 class CutDetector:
