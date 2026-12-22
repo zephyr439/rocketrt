@@ -156,10 +156,10 @@ class CloudWatch:
     """First sign of the rocket passing into cloud, one object per channel. A single picture cannot tell a body just
     veiled by thin cloud from one that has been pale in haze all along, so the body is compared with itself about one
     second earlier: a small head on the body network's features now and their change (the network runs once per judged
-    picture), plus the occlusion score of the picture. A warning needs two of three judged pictures in a row (or one
-    very clear one). Judge at 5-6 pictures per second: from the first contact to a hidden body it takes only 0.5-1 s.
+    picture), plus the occlusion score of the picture. A warning needs two of three judged pictures in a row, one very
+    clear one, or a box lost right after a veiled picture (call update(None, t) while there is no box). Judge at 5-6 pictures per second: from the first contact to a hidden body it takes only 0.5-1 s.
     Trained on checked passages and on clouds blended into clean footage (outputs/backlight/cloud/pair_net.py)."""
-    BACK_S, BACK_MIN, BACK_MAX, KEEP_S, CLEAR_S = 1.0, 0.75, 1.45, 1.6, 1.0
+    BACK_S, BACK_MIN, BACK_MAX, KEEP_S, CLEAR_S, LOST_S = 1.0, 0.75, 1.45, 1.6, 1.0, 0.3
 
     def __init__(self):
         self.reset()
@@ -174,6 +174,10 @@ class CloudWatch:
         """net: bodynet.body_net() outputs of a judged picture (CloudVerdict.net / ImagingVerdict.raw), or None when the
         body has no box; t: seconds, increasing. Returns CloudState."""
         if net is None:
+            # a dense cloud can swallow the rocket within one or two pictures: the box is gone right after a picture
+            # that already showed the veil
+            if self.since is None and self.hot and self.hot[-1][1] and self.LOST_S <= t - self.hot[-1][0] <= 3 * self.LOST_S:
+                self.since = self.last_hot = t
             return CloudState(self.since is not None, 0.0, self.since, lost=self.since is not None)
         m, e = _get_model(), net["emb"]
         while self.hist and t - self.hist[0][0] > self.KEEP_S:

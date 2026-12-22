@@ -21,7 +21,8 @@ from rocketrt.shot import judge_shot
 
 
 def replay(a):
-    """[(t, score, warning, occluded, clear)] and the time per judged picture; one clip, one decoder"""
+    """[(t, score, warning, occluded, clear, since)] (clear None: no box or too small, not judged) and the time per judged
+    picture; one clip, one decoder"""
     job, every = a
     cv2.setNumThreads(1)
     boxes, cap = held_boxes(job["log"]), cv2.VideoCapture(job["clip"])
@@ -41,10 +42,10 @@ def replay(a):
                 s = judge_shot(im, b)
                 st = w.update(s.imaging.raw if s.judged else None, t)
                 ms.append(1e3 * (time.perf_counter() - t0))
-                if s.judged:
-                    rows.append((t, st.score, st.warning, s.cloud.occluded, s.imaging.clear, st.since))
+                rows.append((t, st.score, st.warning, s.cloud.occluded, s.imaging.clear, st.since))
             else:
                 st = w.update(None, t)
+                rows.append((t, 0.0, st.warning, None, None, st.since))
         i += 1
     cap.release()
     return rows, float(np.median(ms)) if ms else np.nan
@@ -63,12 +64,12 @@ def score(job, rows):
     hit, near = [], []
     for a, b, c in job["events"]:
         near.append((a - 0.5, b + 1.5))
-        if c is None or not any(a <= r[0] <= b for r in inw):
+        if c is None or not any(a <= r[0] <= b and r[4] is not None for r in inw):
             continue
-        g = [x[0] for x in on if x[1] >= c - 0.5 and x[0] <= b]
+        g = [x[0] for x in on if x[1] >= c - 0.5 and x[0] <= b + 0.3]
         hit.append(g[0] - c if g else None)
     false = [x for x in on if not any(p <= x[1] and x[0] <= q for p, q in near)]
-    return len(inw), false, hit
+    return sum(r[4] is not None for r in inw), false, hit
 
 
 def main():
