@@ -7,9 +7,15 @@
     s.cloud                                 # rocketrt.cloud.CloudVerdict          云 / 遮挡
     s.summary_zh()                          # e.g. "清晰度 7.8 | 正常 | 无遮挡"
 
+    watch = rocketrt.cloud.CloudWatch()     # one per channel: first sign of passing into cloud
+    st = watch.update(s.imaging.raw if s.judged else None, t)        # t in seconds, every judged picture (5-6 per second)
+
 The three are separate: the caller decides which of them count for a customer (client 2026-12-21).
 """
+from collections import deque
 from dataclasses import dataclass
+
+import numpy as np
 
 from . import backlight as _bl
 from .bodynet import body_net
@@ -47,3 +53,25 @@ def judge_shot(img, box, rgb=None, min_box_frac=None):
     net = body_net(img, box, rgb)
     return ShotVerdict(bv, judge_imaging(img, box, bl=bl, net=net, rgb=rgb, min_box_frac=min_box_frac),
                        judge_cloud(img, box, rgb=rgb, min_box_frac=_bl.MIN_BOX_FRAC if min_box_frac is None else min_box_frac, net=net))
+
+
+class CutDetector:
+    """True on the first picture after a shot cut: the median change of a 32 x 18 point sample against the picture before
+    jumps far above the channel's usual change (a rocket flying into cloud changes the picture over many frames, a cut
+    in one). A fixed camera never cuts; broadcast footage does. A few microseconds per picture."""
+    MIN_STEP, TIMES = 14.0, 8.0
+
+    def __init__(self):
+        self.last, self.steps = None, deque(maxlen=25)
+
+    def update(self, img):
+        h, w = img.shape[:2]
+        s = img[h // 36::max(1, h // 18), w // 64::max(1, w // 32)].astype(np.int16)
+        prev, self.last = self.last, s
+        if prev is None or prev.shape != s.shape:
+            return prev is not None
+        step = float(np.median(np.abs(s - prev).max(axis=2)))
+        usual = float(np.median(self.steps)) if len(self.steps) >= 3 else 2.0
+        cut = step >= self.MIN_STEP and step > self.TIMES * max(usual, 1.0)
+        self.steps.append(min(step, 3.0 * max(usual, 1.0)))
+        return cut

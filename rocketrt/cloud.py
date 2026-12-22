@@ -6,12 +6,17 @@ smoke is a negative factor, operators switch away at the first sign of it; cloud
     v.occl, v.occluded          # 0..1 and yes / no (>= 0.5): cloud or smoke IN FRONT of the body
     v.cloud, v.cloudy           # 0..1 and yes / no: clouds or launch smoke anywhere in the picture
 
+    watch = CloudWatch()        # one per channel: 穿云苗头, the first sign of the rocket passing into cloud
+    st = watch.update(v.net, t)     # every judged picture, t in seconds; watch.update(None, t) when there is no box
+    st.warning, st.since, st.score
+
 occl comes from the body network (rocketrt/bodynet.py, shared with rocketrt/imaging.py: pass its outputs as net= to run
 it once). An even haze or fog over the whole picture is not occlusion: it lowers the contrast / 发灰发白 scores of
 rocketrt/imaging.py. cloud comes from a second small network on the whole picture; clouds move slowly, once or twice a
 second is enough (with_cloud=False skips it).
 """
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import cv2
@@ -86,6 +91,7 @@ class CloudVerdict:
     cloudy: bool = None
     occl: float = None
     occluded: bool = None
+    net: dict = field(default=None, repr=False)      # body network outputs (for CloudWatch, rocketrt.imaging)
 
     @property
     def cloud_zh(self):
@@ -121,7 +127,7 @@ def judge_cloud(img, box, rgb=False, min_box_frac=0.15, net=None, with_cloud=Tru
     if net is None:
         net = body_net(img, box, rgb)
     o = float(np.interp(net["occl"], m["occl_cal_x"], m["occl_cal_y"]))
-    v = CloudVerdict(judged=True, occl=o, occluded=o >= 0.5)
+    v = CloudVerdict(judged=True, occl=o, occluded=o >= 0.5, net=net)
     if with_cloud:
         small = _thumb(img, ANALYSIS_W)
         if rgb:
@@ -131,3 +137,61 @@ def judge_cloud(img, box, rgb=False, min_box_frac=0.15, net=None, with_cloud=Tru
         v.cloud = _logit(float(z @ m["cloud_coef"] + m["cloud_b"]))
         v.cloudy = v.cloud >= float(m["cloud_thr"])
     return v
+
+
+@dataclass
+class CloudState:
+    """穿云 state of one channel: warning from the first sign until the body has been clear again for CloudWatch.CLEAR_S"""
+    warning: bool
+    score: float                 # 0..1, >= 0.5 = this picture shows cloud / smoke newly in front of the body
+    since: float = None          # when the warning began (seconds, the caller's clock)
+    lost: bool = False           # the body's box was lost while the warning was on (the rocket is in the cloud)
+
+    @property
+    def zh(self):
+        return ("在云中" if self.lost else "穿云") if self.warning else ""
+
+
+class CloudWatch:
+    """First sign of the rocket passing into cloud, one object per channel. A single picture cannot tell a body just
+    veiled by thin cloud from one that has been pale in haze all along, so the body is compared with itself about one
+    second earlier: a small head on the body network's features now and their change (the network runs once per judged
+    picture), plus the occlusion score of the picture. A warning needs two of three judged pictures in a row (or one
+    very clear one). Judge at 5-6 pictures per second: from the first contact to a hidden body it takes only 0.5-1 s.
+    Trained on checked passages and on clouds blended into clean footage (outputs/backlight/cloud/pair_net.py)."""
+    BACK_S, BACK_MIN, BACK_MAX, KEEP_S, CLEAR_S = 1.0, 0.75, 1.45, 1.6, 1.0
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """new shot / other camera on this channel"""
+        self.hist = deque()              # (t, embedding)
+        self.hot = deque(maxlen=3)       # (t, score >= 0.5)
+        self.since = self.last_hot = None
+
+    def update(self, net, t):
+        """net: bodynet.body_net() outputs of a judged picture (CloudVerdict.net / ImagingVerdict.raw), or None when the
+        body has no box; t: seconds, increasing. Returns CloudState."""
+        if net is None:
+            return CloudState(self.since is not None, 0.0, self.since, lost=self.since is not None)
+        m, e = _get_model(), net["emb"]
+        while self.hist and t - self.hist[0][0] > self.KEEP_S:
+            self.hist.popleft()
+        back = [h for h in self.hist if self.BACK_MIN <= t - h[0] <= self.BACK_MAX]
+        p = min(back, key=lambda h: abs(t - h[0] - self.BACK_S))[1] if back else (self.hist[0][1] if self.hist else e)
+        self.hist.append((t, e))
+        x = m["pair_w1"] @ np.concatenate([e, e - p]) + m["pair_b1"]
+        x = x * np.clip(x / 6.0 + 0.5, 0.0, 1.0)                           # hard swish
+        s = _logit(float(m["pair_w2"] @ x + m["pair_b2"])) + 0.5 * net["occl"]
+        score = float(np.interp(s, m["watch_x"], (0.0, 0.5, 0.9, 1.0)))
+        hot = score >= 0.5
+        self.hot.append((t, hot))
+        on = score >= 0.9 or (hot and sum(h for u, h in self.hot if t - u < 0.6) >= 2)
+        if hot and (on or self.since is not None):
+            self.last_hot = t
+            if self.since is None:
+                self.since = t
+        elif self.since is not None and t - self.last_hot >= self.CLEAR_S:
+            self.since = None
+        return CloudState(self.since is not None, score, self.since)

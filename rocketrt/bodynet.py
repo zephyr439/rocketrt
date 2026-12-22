@@ -55,11 +55,15 @@ def _load():
 
 
 def body_net(img, box, rgb=False):
-    """{output name: value in the labels' units} for the body in box (x0, y0, x1, y1)"""
+    """{output name: value in the labels' units} for the body in box (x0, y0, x1, y1), and "emb": the 576 features (for
+    rocketrt.cloud.CloudWatch)"""
     c = body_crop(img, box)
     if not rgb:
         c = c[..., ::-1]
     x = ((c.astype(np.float32) - MEAN) / STD).transpose(2, 0, 1)[None]
     net = _load()
     net.setInput(np.ascontiguousarray(x))
-    return dict(zip(OUTPUTS, (net.forward()[0] * SCALE).tolist()))
+    y, e = net.forward(["y", "e"])
+    out = dict(zip(OUTPUTS, (y[0] * SCALE).tolist()))
+    out["emb"] = e[0].copy()
+    return out
