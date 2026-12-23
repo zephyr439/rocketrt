@@ -199,5 +199,5 @@ class ChannelShot:
             (self.on.add if x >= 0.5 + (-self.DIM_BAND if d in self.on else self.DIM_BAND * (len(self.last3) > 1)) else self.on.discard)(d)
         im = _SteadyImaging(clear=c, unclear=bool(self.unclear), **{d: float(x) for d, x in zip(DIMS, self.ema[1:6])}, raw=s.imaging.raw, on=tuple(d for d in DIMS if d in self.on))
         self.state = ShotState(t, True, backlight=self.bl.backlight_verdict(), imaging=im, occl=float(m[6]), occluded=bool(m[6] >= 0.5),
-                               cloud=self.cloud, cloudy=self.cloudy, watch=self.watch.update(s.imaging.raw, t), raw=s)
+                               cloud=self.cloud, cloudy=self.cloudy, watch=self.watch.update(s.imaging.raw, t, clear=s.imaging.clear), raw=s)
         return self.state

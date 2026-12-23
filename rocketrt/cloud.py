@@ -8,6 +8,7 @@ smoke is a negative factor, operators switch away at the first sign of it; cloud
 
     watch = CloudWatch()        # one per channel: 穿云苗头, the first sign of the rocket passing into cloud
     st = watch.update(v.net, t)     # every judged picture, t in seconds; watch.update(None, t) when there is no box
+                                    # add clear=<ImagingVerdict.clear of the picture> for fewer false warnings (ChannelShot does)
     st.warning, st.since, st.score
 
 occl comes from the body network (rocketrt/bodynet.py, shared with rocketrt/imaging.py: pass its outputs as net= to run
@@ -158,8 +159,14 @@ class CloudWatch:
     second earlier: a small head on the body network's features now and their change (the network runs once per judged
     picture), plus the occlusion score of the picture. A warning needs two of three judged pictures in a row, one very
     clear one, or a box lost right after a veiled picture (call update(None, t) while there is no box). Judge at 5-6 pictures per second: from the first contact to a hidden body it takes only 0.5-1 s.
-    Trained on checked passages and on clouds blended into clean footage (outputs/backlight/cloud/pair_net.py)."""
+    Trained on checked passages and on clouds blended into clean footage (outputs/backlight/cloud/pair_net.py).
+    A warning only starts when there was a "before": the body judged for HIST_S already, and, with the picture's clarity
+    given (clear=ImagingVerdict.clear of this picture alone), the clarity has fallen by DROP points against about one
+    second ago. A cloud in front of the body lowers it at once; a background changing from hill to sky, a first picture
+    after a cut or an already hazy body do not (2026-12-23, 570 clips: false warnings 43 -> 24, entries warned 71 -> 67 of
+    77, of those with a usable body before 48 -> 48 of 52, same delay)."""
     BACK_S, BACK_MIN, BACK_MAX, KEEP_S, CLEAR_S, LOST_S = 1.0, 0.75, 1.45, 1.6, 1.0, 0.3
+    HIST_S, DROP, GAP_S = 0.3, 0.5, 1.0
 
     def __init__(self):
         self.reset()
@@ -167,16 +174,34 @@ class CloudWatch:
     def reset(self):
         """new shot / other camera on this channel"""
         self.hist = deque()              # (t, embedding)
-        self.hot = deque(maxlen=3)       # (t, score >= 0.5)
+        self.hot = deque(maxlen=3)       # (t, score >= 0.5, a warning may start)
+        self.clears = deque()            # (t, clarity of the picture)
+        self.first = self.t_box = None   # first / last picture with a judged body
         self.since = self.last_hot = None
 
-    def update(self, net, t):
+    def _may_start(self, clear, t):
+        """is there a "before", and was the body clearer then?"""
+        if self.first is None or (self.t_box is not None and t - self.t_box > self.GAP_S):
+            self.first = t
+            self.clears.clear()
+        self.t_box = t
+        ok = t - self.first >= self.HIST_S - 1e-6
+        if clear is None:
+            return ok
+        while self.clears and t - self.clears[0][0] > self.KEEP_S:
+            self.clears.popleft()
+        c = [x for u, x in self.clears if u < t - 0.45]
+        old = float(np.median(c)) if c else max((x for _, x in self.clears), default=None)
+        self.clears.append((t, clear))
+        return ok and old is not None and old - clear >= self.DROP
+
+    def update(self, net, t, clear=None):
         """net: bodynet.body_net() outputs of a judged picture (CloudVerdict.net / ImagingVerdict.raw), or None when the
-        body has no box; t: seconds, increasing. Returns CloudState."""
+        body has no box; t: seconds, increasing; clear: ImagingVerdict.clear of this picture. Returns CloudState."""
         if net is None:
             # a dense cloud can swallow the rocket within one or two pictures: the box is gone right after a picture
             # that already showed the veil
-            if self.since is None and self.hot and self.hot[-1][1] and self.LOST_S <= t - self.hot[-1][0] <= 3 * self.LOST_S:
+            if self.since is None and self.hot and self.hot[-1][1] and self.hot[-1][2] and self.LOST_S <= t - self.hot[-1][0] <= 3 * self.LOST_S:
                 self.since = self.last_hot = t
             return CloudState(self.since is not None, 0.0, self.since, lost=self.since is not None)
         m, e = _get_model(), net["emb"]
@@ -190,8 +215,9 @@ class CloudWatch:
         s = _logit(float(m["pair_w2"] @ x + m["pair_b2"])) + 0.5 * net["occl"]
         score = float(np.interp(s, m["watch_x"], (0.0, 0.5, 0.9, 1.0)))
         hot = score >= 0.5
-        self.hot.append((t, hot))
-        on = score >= 0.9 or (hot and sum(h for u, h in self.hot if t - u < 0.6) >= 2)
+        may = self._may_start(clear, t)
+        self.hot.append((t, hot, may))
+        on = may and (score >= 0.9 or (hot and sum(h for u, h, _ in self.hot if t - u < 0.6) >= 2))
         if hot and (on or self.since is not None):
             self.last_hot = t
             if self.since is None:
