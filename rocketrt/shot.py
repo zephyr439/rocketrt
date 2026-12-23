@@ -7,20 +7,25 @@
     s.cloud                                 # rocketrt.cloud.CloudVerdict          云 / 遮挡
     s.summary_zh()                          # e.g. "清晰度 7.8 | 正常 | 无遮挡"
 
-    watch = rocketrt.cloud.CloudWatch()     # one per channel: first sign of passing into cloud
-    st = watch.update(s.imaging.raw if s.judged else None, t)        # t in seconds, every judged picture (5-6 per second)
+Video: one ChannelShot per camera, steady numbers (single pictures jump by a few tenths of a point):
+
+    ch = ChannelShot()                      # judges about 6 pictures per second, whatever the frame rate
+    st = ch.update(img, box, t)             # every frame; box None when the detector found nothing; t in seconds
+    st.judged, st.backlight.backlit, st.imaging.clear, st.imaging.unclear, st.imaging.problems_zh, st.occluded
+    st.warning                              # 穿云苗头: the first sign of passing into cloud (rocketrt.cloud.CloudWatch)
+    st.as_dict()                            # plain numbers for a log or another program
 
 The three are separate: the caller decides which of them count for a customer (client 2026-12-21).
 """
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from . import backlight as _bl
 from .bodynet import body_net
-from .cloud import CloudVerdict, judge_cloud
-from .imaging import ImagingVerdict, judge_imaging
+from .cloud import CloudState, CloudVerdict, CloudWatch, judge_cloud
+from .imaging import DIMS, ImagingVerdict, clear_threshold, judge_imaging
 
 
 @dataclass
@@ -28,6 +33,7 @@ class ShotVerdict:
     backlight: object
     imaging: ImagingVerdict
     cloud: CloudVerdict
+    analysis: object = field(default=None, repr=False)      # rocketrt.backlight.Backlight: measurements, rule scores (for ChannelJudge)
 
     @property
     def judged(self):
@@ -50,10 +56,10 @@ def judge_shot(img, box, rgb=None, min_box_frac=None, with_cloud=True):
     bl = _bl.analyze(img, _bl.targets_from_boxes([box], img.shape) if box is not None else None, min_box_frac=min_box_frac, rgb=rgb)
     bv = bl.backlight_verdict()
     if not bl.judged:
-        return ShotVerdict(bv, ImagingVerdict(judged=False, skip=bl.skip), CloudVerdict(judged=False))
+        return ShotVerdict(bv, ImagingVerdict(judged=False, skip=bl.skip), CloudVerdict(judged=False), bl)
     net = bl.net or body_net(img, box, rgb)
     return ShotVerdict(bv, judge_imaging(img, box, bl=bl, net=net, rgb=rgb, min_box_frac=min_box_frac),
-                       judge_cloud(img, box, rgb=rgb, min_box_frac=_bl.MIN_BOX_FRAC if min_box_frac is None else min_box_frac, net=net, with_cloud=with_cloud))
+                       judge_cloud(img, box, rgb=rgb, min_box_frac=_bl.MIN_BOX_FRAC if min_box_frac is None else min_box_frac, net=net, with_cloud=with_cloud), bl)
 
 
 class CutDetector:
@@ -76,3 +82,116 @@ class CutDetector:
         cut = step >= self.MIN_STEP and step > self.TIMES * max(usual, 1.0)
         self.steps.append(min(step, 3.0 * max(usual, 1.0)))
         return cut
+
+
+@dataclass
+class ShotState:
+    """steady verdict of one channel at one moment (ChannelShot.update)"""
+    t: float
+    judged: bool                                 # False: no box or box too small right now -> 未检测
+    skip: str = None                             # why not judged (rocketrt.backlight.SKIP_ZH key)
+    backlight: object = None                     # BacklightVerdict, smoothed with hysteresis (rocketrt.backlight.ChannelJudge)
+    imaging: ImagingVerdict = None               # smoothed clarity and problems; unclear and problems_zh with hysteresis
+    occl: float = None                           # 0..1 cloud / smoke in front of the body
+    occluded: bool = None
+    cloud: float = None                          # 0..1 clouds / smoke anywhere in the picture (once a second)
+    cloudy: bool = None
+    watch: CloudState = None
+    raw: ShotVerdict = field(default=None, repr=False)      # the last judged picture alone
+
+    @property
+    def warning(self):
+        """穿云苗头 (stays on while the rocket is in the cloud and its box is lost)"""
+        return bool(self.watch is not None and self.watch.warning)
+
+    def as_dict(self):
+        d = dict(t=round(float(self.t), 3), judged=self.judged, warning=self.warning)
+        if self.judged:
+            b, m = self.backlight, self.imaging
+            d.update(backlit=bool(b.backlit), backlight=round(float(b.score), 3), confidence=round(float(b.confidence), 3), clear=round(m.clear, 2),
+                     unclear=bool(m.unclear), **{k: round(getattr(m, k), 3) for k in DIMS}, occl=round(self.occl, 3), occluded=bool(self.occluded))
+            if self.cloud is not None:
+                d["cloud"] = round(float(self.cloud), 3)
+        else:
+            d["skip"] = self.skip
+        return d
+
+    def summary_zh(self):
+        w = self.watch.zh if self.watch is not None else ""
+        if not self.judged:
+            return w or _bl.SKIP_ZH.get(self.skip, "")
+        p = [f"清晰度 {self.imaging.clear:.1f}" + (f"（{'、'.join(self.imaging.problems_zh)}）" if self.imaging.problems_zh else ""),
+             self.backlight.level_name, "箭体被遮挡" if self.occluded else "无遮挡"]
+        return " | ".join(p + ([w] if w else []))
+
+
+@dataclass
+class _SteadyImaging(ImagingVerdict):
+    """ImagingVerdict whose list of problems is the smoothed one with hysteresis"""
+    on: tuple = ()
+
+    @property
+    def main(self):
+        return max(self.on, key=lambda d: getattr(self, d)) if self.on else None
+
+    @property
+    def problems_zh(self):
+        from .imaging import DIMS_ZH
+        return [DIMS_ZH[k] for k in sorted(self.on, key=lambda d: -getattr(self, d))]
+
+
+class ChannelShot:
+    """All judgements of one camera, steady over time. Every number is the median of the last three judged pictures, then an
+    exponential average (alpha); "unclear" and the problems change only a little beyond their thresholds. 481 development
+    clips (97 min, 6 pictures per second): "unclear" changes 17.5 times a minute on single pictures, 2.7 with this; mean
+    distance to the median of the two seconds around, which needs the future: 0.22 -> 0.15 points. A cut in the picture
+    or HOLD_S without a box starts afresh. One object per camera; not thread-safe.
+    every_s: seconds between judged pictures (update() in between returns the last state); cloud_every_s: how often to look
+    for clouds in the whole picture (None = never, saves about 3 ms each time)."""
+    HOLD_S, CLEAR_BAND, DIM_BAND = 1.0, 0.3, 0.12
+
+    def __init__(self, every_s=0.16, cloud_every_s=1.0, alpha=0.4, rgb=None, min_box_frac=None, detect_cuts=True):
+        self.every_s, self.cloud_every_s, self.alpha, self.rgb, self.min_box_frac = every_s, cloud_every_s, alpha, rgb, min_box_frac
+        self.cuts, self.watch = CutDetector() if detect_cuts else None, CloudWatch()
+        self.state, self.t_next = None, None
+        self.reset()
+
+    def reset(self):
+        """new shot on this camera (called by itself on a cut)"""
+        self.bl = _bl.ChannelJudge(every=1, rgb=self.rgb, min_box_frac=self.min_box_frac)
+        self.last3, self.ema, self.unclear, self.on = deque(maxlen=3), None, None, set()
+        self.t_box = self.t_cloud = self.cloud = self.cloudy = None
+        self.watch.reset()
+
+    def update(self, img, box, t):
+        """ShotState; img HxWx3 uint8, box (x0, y0, x1, y1) in pixels or None, t seconds (increasing)"""
+        if self.t_next is not None and self.state is not None and self.state.t <= t < self.t_next - 1e-6:
+            return self.state
+        self.t_next = t + self.every_s
+        if self.cuts is not None and self.cuts.update(img):
+            self.reset()
+        look = self.cloud_every_s is not None and (self.t_cloud is None or t - self.t_cloud >= self.cloud_every_s)
+        s = judge_shot(img, box, rgb=self.rgb, min_box_frac=self.min_box_frac, with_cloud=look)
+        if not s.judged:
+            if self.t_box is not None and t - self.t_box > self.HOLD_S:
+                keep = self.watch                                   # a warning stays on while the rocket is in the cloud
+                self.watch = CloudWatch()
+                self.reset()
+                self.watch = keep
+            self.state = ShotState(t, False, skip=s.imaging.skip, watch=self.watch.update(None, t), raw=s)
+            return self.state
+        self.t_box = t
+        if look:
+            self.t_cloud, self.cloud, self.cloudy = t, s.cloud.cloud, s.cloud.cloudy
+        self.bl.feed(s.analysis)
+        self.last3.append([s.imaging.clear, *(getattr(s.imaging, d) for d in DIMS), s.cloud.occl])
+        m = np.median(np.array(self.last3), axis=0)
+        self.ema = m if self.ema is None else (1 - self.alpha) * self.ema + self.alpha * m
+        c, thr = float(self.ema[0]), clear_threshold()
+        self.unclear = c < thr if self.unclear is None else c < thr + (self.CLEAR_BAND if self.unclear else -self.CLEAR_BAND)
+        for d, x in zip(DIMS, self.ema[1:]):
+            (self.on.add if x >= 0.5 + (-self.DIM_BAND if d in self.on else self.DIM_BAND * (len(self.last3) > 1)) else self.on.discard)(d)
+        im = _SteadyImaging(clear=c, unclear=bool(self.unclear), **{d: float(x) for d, x in zip(DIMS, self.ema[1:6])}, raw=s.imaging.raw, on=tuple(d for d in DIMS if d in self.on))
+        self.state = ShotState(t, True, backlight=self.bl.backlight_verdict(), imaging=im, occl=float(m[6]), occluded=bool(m[6] >= 0.5),
+                               cloud=self.cloud, cloudy=self.cloudy, watch=self.watch.update(s.imaging.raw, t), raw=s)
+        return self.state

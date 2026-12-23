@@ -83,6 +83,11 @@ def _predict(x):
     return 0.5 * (lin + tree)
 
 
+def clear_threshold():
+    """clarity below this = unclear (reject)"""
+    return float(_model()["clear_thr"])
+
+
 def features(bl, net):
     """model input: the backlight judge's measurements, then the body network's outputs"""
     M = _model()
