@@ -151,7 +151,7 @@ def job_demo(a):
             if abs(r["src_t"] - t) > 1.0 / fps:
                 continue
             out[(src, round(r["src_t"], 3))] = dict(video=r["video"], logged=r["conf"],
-                                                     res=_res(M.analyze(fr, [M.Target(box=r["box"])])))
+                                                     res=_res(M.analyze(fr, [M.Target(box=[v * fr.shape[1] / 1920.0 for v in r["box"]])])))   # logged on a 1920 wide picture (fixed 2026-12-23)
     return "demo", out
 
 

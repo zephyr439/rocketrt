@@ -217,6 +217,11 @@ USE_LIGHT = True
 LIGHT_CAP = ((0.1, 0.3, 0.5, 0.9), (0.0, 0.15, 0.5, 1.0))
 LIGHT_FLOOR = ((0.5, 1.0, 1.5), (0.0, 0.5, 1.0))
 BLUE_SIL = (20.0, 130.0)
+# a visible sun disc (round 27, 2026-12-23): a round clipped spot with a halo that falls off evenly all around, within SUN_DISC_NEAR
+# body lengths of the rocket and not in the flame's direction, is a light behind the rocket however well the body is still seen.
+# The learned level had been trained on sky-only frames and vetoed such wide shots (Ceres-1 Y10, ZQ-2E Y7: ground in the
+# picture, crisp body). A flame, a logo or a sunlit cloud is not round, has no even halo or lies behind the tail.
+SUN_DISC_MIN, SUN_DISC_NEAR, SUN_DISC_CONF = 0.018, 2.5, 0.75      # diameter / picture width; body lengths; confidence it gives
 LIGHT_FILE = Path(__file__).with_name("backlight_light.npz")
 _LIGHT = None
 
@@ -262,6 +267,54 @@ def light_level(f, lg, c, net):
     return float(min(2.0, max(0.0, 0.5 * (tree + float(M["lin_w"] @ net["emb"]) + float(M["lin_b"])))))
 
 
+def sun_disc(img, box):
+    """(x, y, diameter) in pixels of a sun disc near the object, or None (either channel order)"""
+    W = 480
+    k = W / img.shape[1]
+    s = _thumb(img, W)
+    H = s.shape[0]
+    n, _, st, ct = cv2.connectedComponentsWithStats((s.min(axis=2) >= 246).astype(np.uint8), connectivity=8)
+    if n < 2:
+        return None
+    grey = None
+    b = [float(v) * k for v in box]
+    bw, bh = b[2] - b[0], b[3] - b[1]
+    L = max(bw, bh)
+    for i in range(1, n):
+        x, y, w, h, a = (int(v) for v in st[i])
+        r = float(np.sqrt(a / np.pi))
+        if 2 * r < SUN_DISC_MIN * W or a > 0.12 * W * H:
+            continue
+        edge = x <= 1 or y <= 1 or x + w >= W - 1
+        if min(a / (np.pi / 4 * w * h), 1.2) * min(w, h) / max(w, h) < (0.62 if edge else 0.72):
+            continue
+        cx, cy = ct[i]
+        dx, dy = max(b[0] - cx, 0.0, cx - b[2]), max(b[1] - cy, 0.0, cy - b[3])
+        if np.hypot(dx, dy) > SUN_DISC_NEAR * L:
+            continue
+        if grey is None:
+            grey = s.astype(np.float32).mean(axis=2)
+        q = 4.2 * r
+        yy, xx = np.mgrid[max(0, int(cy - q)):min(H, int(cy + q) + 1), max(0, int(cx - q)):min(W, int(cx + q) + 1)]
+        d, P = np.hypot(xx - cx, yy - cy) / r, grey[yy, xx]
+        sec = np.floor((np.arctan2(yy - cy, xx - cx) + np.pi) / (np.pi / 4)).astype(int) % 8
+        ring = [[np.median(P[m]) for m in ((d >= lo) & (d < hi) & (sec == j) for j in range(8)) if m.sum() >= 2]
+                for lo, hi in ((1.35, 1.9), (2.4, 3.2), (3.4, 4.2))]
+        if min(len(v) for v in ring) < 4:
+            continue
+        f = [float(np.median(v)) for v in ring]
+        if f[0] < 200 or f[0] - f[1] < 4 or f[1] - f[2] < 1 or np.std(ring[0]) > 16:
+            continue
+        if bh >= bw:                                    # in the flame's direction: only a very sharp round spot in a dark sky
+            tail = cy > b[3] - 0.1 * L and abs(cx - (b[0] + b[2]) / 2) < 0.6 * L + 0.5 * (cy - b[3])
+        else:
+            tail = dx > 0 and dy < 0.35 * L
+        if tail and (f[0] - f[1] < 40 or np.std(ring[0]) > 13 or dx < 0.25 * bw):
+            continue
+        return cx / k, cy / k, 2 * r / k
+    return None
+
+
 def confidence_of(conf):
     """0..1: share of labellers who would call a frame with this rule confidence backlit (CONF_CAL)"""
     return None if conf is None else float(np.interp(conf, CONF_CAL[0], CONF_CAL[1]))
@@ -291,6 +344,7 @@ class Backlight:
     crop_term: float = None          # the crop network's correction (labels' 0..10 scale), None when not run
     dark: float = None               # 0..1 the object imaged darker than its surroundings (>= 0.5: 主体偏暗), any cause
     light: float = None              # learned light level behind the object, 0 none .. 2 clear (None: rules only)
+    sun: tuple = None                # (x, y, diameter) of a visible sun disc near the object, when it decided
     net: dict = field(default=None, repr=False)      # body network outputs (rocketrt.bodynet), when it was run
     veto: float = None               # learned veto probability (USE_VETO; None when not run); < VETO_T: vetoed
     judged: bool = True              # False: on the negative list, nothing was judged
@@ -1319,7 +1373,7 @@ def analyze(img_bgr, targets=None, attached="auto", width=None, crop_net=None, m
             q, issue = quality_with_crop(qm, ct, f, lg)
     rel = f.get("q_rel")
     dark = None if rel is None or rel != rel else float(_ramp(-rel, -DARK_REL - 0.05, -DARK_REL + 0.05))
-    conf, vp, light = float(c[k]), None, None
+    conf, vp, light, sun = float(c[k]), None, None, None
     if USE_LIGHT and b is not None and _light_model():
         if net is None:
             net = _light_model()["body_net"](img_bgr, b.box, rgb)
@@ -1331,13 +1385,17 @@ def analyze(img_bgr, targets=None, attached="auto", width=None, crop_net=None, m
         if f.get("sky_rb", 0.0) <= -BLUE_SIL[0] and f.get("sky_v", 0.0) >= BLUE_SIL[1]:
             cap = max(cap, c["subject_dark"])
         conf = min(conf, cap)
+        if conf < SUN_DISC_CONF and f.get("bg_sat", 0.0) >= 0.0005:
+            sun = sun_disc(img_bgr, b.box)
+            if sun is not None:
+                conf, k = SUN_DISC_CONF, "sun"
     if USE_VETO and conf >= 0.5:
         vp = veto_prob(f)
         if vp < float(_veto_model()["veto_t"]):
             conf = min(conf, VETO_CAP)                     # vetoed: at most "slight"
     # the backlight severity stays on the measured quality it was fitted with
     return Backlight(score=graded_score(conf, f, qm), cue=k, cues=c, feats=f, conf=conf, quality=q, issue=issue,
-                     qfactors=lg, quality_measured=qm, crop_term=ct, dark=dark, veto=vp, light=light, net=net)
+                     qfactors=lg, quality_measured=qm, crop_term=ct, dark=dark, veto=vp, light=light, net=net, sun=sun)
 
 
 def skip_reason(shape, box, min_box_frac=None):
