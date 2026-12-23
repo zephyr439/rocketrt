@@ -3,7 +3,8 @@ and compare two such runs (what got better, what got worse, which frames / clips
 
 Suites (development data only; test_web8 .. test_web14 and data/photo_set1 .. photo_set4 were the blind tests of 2026-12-17 .. 12-20 and
 are development data since, sets w8 .. w14 and p1 .. p4 = still photos with the collector's approximate body boxes;
-2026-12-23: c1 / b1 = data/cloud_web1 / cloud_blind1, 33 launches picked for cloud):
+2026-12-23: c1 / b1 = data/cloud_web1 / cloud_blind1, 33 launches picked for cloud; w16 = 20 random Chinese
+launches (blind test of 2026-12-23), w16b = 8 with light behind the rocket, night1 = 14 night launches):
   labels  AI-labelled sky frames (the labellers are AI models, not humans): rubric_labels, dev5, dev6, test_web5/6/7/8
           (outputs/backlight/{rubric_labels, dev5, dev6, blind56/w5, blind56/w6, blind7/w7, blind8/w8}); scene S, box on the body,
           box >= 15 % of the picture height; categories as in tools/eval_clear_cases.py
@@ -49,13 +50,14 @@ LABEL_SETS = {"rubric_labels": B / "rubric_labels", "dev5": B / "dev5", "dev6": 
               "w6": B / "blind56/w6", "w7": B / "blind7/w7", "w8": B / "blind8/w8", "w9": B / "blind9/w9", "w10": B / "blind10/w10", "w11": B / "blind11/w11",
               "w12": B / "blind12/w12", "p1": B / "blind12/p1",
               "w13": B / "blind13/w13", "p2": B / "blind13/p2", "p3": B / "blind14/p3", "p4": B / "blind15/p4", "w14": B / "blind15/w14",
-              "c1": B / "blind16/c1", "b1": B / "blind16/b1"}
+              "c1": B / "blind16/c1", "b1": B / "blind16/b1", "w16": B / "blind17/w16", "w16b": B / "blind17/w16b", "night1": B / "round26/night1"}
 CLIP_DIRS = {"dev5": "bl_dev5_clips", "dev6": "bl_dev6_clips", "w5": "test_web5_clips", "w6": "test_web6_clips",
-             "w7": "test_web7_clips", "w8": "test_web8_clips", "w9": "test_web9_clips", "w10": "test_web10_clips", "w11": "test_web11_clips", "w12": "test_web12_clips", "w13": "test_web13_clips", "w14": "test_web14_clips", "c1": "cloud_web1_clips", "b1": "cloud_blind1_clips"}
+             "w7": "test_web7_clips", "w8": "test_web8_clips", "w9": "test_web9_clips", "w10": "test_web10_clips", "w11": "test_web11_clips", "w12": "test_web12_clips", "w13": "test_web13_clips", "w14": "test_web14_clips", "c1": "cloud_web1_clips", "b1": "cloud_blind1_clips", "w16": "test_web16_clips", "w16b": "test_web16b_clips", "night1": "night_dev_clips"}
 TRACKLOGS = {"bl_dev5_clips": B / "dev5/tracklogs", "bl_dev6_clips": B / "dev6/tracklogs",
              "test_web5_clips": B / "blind56/tracklogs5", "test_web6_clips": B / "blind56/tracklogs6",
              "test_web7_clips": B / "blind7/tracklogs", "test_web8_clips": B / "blind8/tracklogs", "test_web9_clips": B / "blind9/tracklogs", "test_web10_clips": B / "blind10/tracklogs", "test_web11_clips": B / "blind11/tracklogs", "test_web12_clips": B / "blind12/tracklogs", "test_web13_clips": B / "blind13/tracklogs", "test_web14_clips": B / "blind15/tracklogs",
-             "cloud_web1_clips": B / "cloud/tracklogs_web1", "cloud_blind1_clips": B / "cloud/blind1/tracklogs"}
+             "cloud_web1_clips": B / "cloud/tracklogs_web1", "cloud_blind1_clips": B / "cloud/blind1/tracklogs",
+             "test_web16_clips": B / "blind17/tracklogs", "test_web16b_clips": B / "blind17/tracklogs_w16b", "night_dev_clips": B / "round26/tracklogs_night1"}
 # night clips: dark sky, the only strong light is the rocket's own flame (and the moon) -> the shown level should stay
 # green (client: the own flame is never backlight). Looked at 2026-12-17. Not included: test_web7 Soyuz VS15 / VS16
 # "nightflame" -- Arianespace's 3-D flight animation, not camera footage (they slipped into test_web7).
