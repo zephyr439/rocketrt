@@ -152,11 +152,10 @@ SKIP_ZH = {"no_box": "无目标框，未检测", "box_small": "目标框过小�
 
 # confidence (把握度, client 2026-12-18: give a confidence besides the severity so the business layer can set its own
 # cut-off): the strongest rule's confidence mapped to the share of AI labellers (not humans) who call such a frame
-# backlit (light >= 1, slight or more). Monotone (isotonic) fit on the development sets, 3,211 sky frames incl.
-# test_web5-8; fitted on half of the videos, the other half deviates by 0.07 on average per band. The yes/no threshold
-# (rule confidence 0.5) sits at about 0.42. Unlike score, it does not grow with severity: a sure but mild backlight
-# and a blinding one both read high.
-CONF_CAL = ((0.0, 0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9, 1.0), (0.06, 0.11, 0.18, 0.27, 0.42, 0.47, 0.57, 0.69, 0.86))
+# backlit (light >= 1, slight or more). Monotone fit, 2026-12-23 (after the learned light level): 5,463 sky frames, every
+# frame judged by a model that never saw its launch. The yes/no threshold (confidence 0.5) sits at about 0.52. Unlike
+# score, it does not grow with severity: a sure but mild backlight and a blinding one both read high.
+CONF_CAL = ((0.0, 0.1, 0.25, 0.4, 0.5, 0.65, 0.77, 0.9, 1.0), (0.06, 0.30, 0.46, 0.50, 0.52, 0.63, 0.70, 0.86, 0.94))
 
 
 # learned veto (2026-12-18): when the rules call a frame backlit, a gradient-boosting model on the same measurements
@@ -202,6 +201,67 @@ def veto_prob(f):
     return float(1.0 / (1.0 + np.exp(-(float(V["base"]) + V["val"][r, idx].sum()))))
 
 
+# learned light level (round 24, 2026-12-23): is there a light behind the rocket at all? The rules measure "darker than a
+# bright sky" / "washed out"; under a bright overcast or in front of sunlit clouds a normally lit body meets them too
+# (33 launches picked for cloud, outputs/backlight/blind16: 25 of 194 clearly not backlit frames called backlit). A small
+# model on the same measurements and on the body network's view of the rocket (rocketrt/bodynet.py, the network the
+# imaging and cloud scores run anyway) predicts the level AI labellers gave (mean of their 0-3, capped at 2; not humans;
+# a slight light with a body nobody calls dark counts as 0). It corrects the rules' confidence:
+#   level below 0.5 -> not backlit whatever the rules say (LIGHT_CAP), level from 1.0 on -> backlit even if no rule fires
+#   (LIGHT_FLOOR), in between the rules decide; a dark body in a blue daytime sky (rule subject_dark, sky at least
+#   BLUE_SIL bluer than red and that bright) is never vetoed: client 2026-12-10, in a blue sky the body shows the light.
+# 10 folds by launch, 5,463 sky frames: strong 109 -> 111 of 114, clear not backlit 85 -> 15 of 2,664, dark without a light
+# source 159 -> 79 of 1,655. Needs backlight_light.npz and body_mnv3s.onnx next to this file; without them the rules decide
+# alone. USE_LIGHT = False: rules only (about 4 ms less per picture when nothing else runs the body network).
+USE_LIGHT = True
+LIGHT_CAP = ((0.1, 0.3, 0.5, 0.9), (0.0, 0.15, 0.5, 1.0))
+LIGHT_FLOOR = ((0.5, 1.0, 1.5), (0.0, 0.5, 1.0))
+BLUE_SIL = (20.0, 130.0)
+LIGHT_FILE = Path(__file__).with_name("backlight_light.npz")
+_LIGHT = None
+
+
+def _light_model():
+    """the learned light level's arrays, or False when a file is missing (rules only)"""
+    global _LIGHT
+    if _LIGHT is None:
+        try:
+            from rocketrt import bodynet as bn             # also for a copy of this module outside the package (replays)
+            fn = LIGHT_FILE if LIGHT_FILE.exists() else Path(bn.__file__).with_name(LIGHT_FILE.name)
+            z = np.load(fn)
+            if not bn.ONNX.exists():
+                raise FileNotFoundError(bn.ONNX)
+        except (ImportError, OSError) as e:
+            import warnings
+            warnings.warn(f"backlight: learned light level off ({e}), rules only")
+            _LIGHT = False
+            return _LIGHT
+        M = {k: z[k] for k in z.files}
+        n = [str(x) for x in M["names"]]
+        M["names"] = [x for x in n if not x.startswith(("cue_", "net_"))]
+        M["cues"] = [x[4:] for x in n if x.startswith("cue_")]
+        M["outs"] = [x[4:] for x in n if x.startswith("net_")]
+        M["rows"], M["body_net"] = np.arange(M["feat"].shape[0]), bn.body_net
+        _LIGHT = M
+    return _LIGHT
+
+
+def light_level(f, lg, c, net):
+    """0..2: the light behind the rocket (0 none, 1 slight, 2 clear) from the measurements f, the quality factors lg, the
+    rule scores c and the body network's outputs net"""
+    M = _light_model()
+    x = [lg.get(n[3:], np.nan) if n.startswith("lg_") else f.get(n, np.nan) for n in M["names"]]
+    x += [c.get(n, 0.0) for n in M["cues"]] + [net[n] for n in M["outs"]]
+    x = np.array([np.nan if v is None else v for v in x], np.float64)
+    r, i = M["rows"], np.zeros(len(M["rows"]), np.int64)
+    for _ in range(int(M["depth"])):
+        v = x[M["feat"][r, i]]
+        left = np.where(np.isnan(v), M["mleft"][r, i] == 1, v <= M["thr"][r, i])
+        i = np.where(M["leaf"][r, i] == 1, i, np.where(left, M["left"][r, i], M["right"][r, i]))
+    tree = float(M["base"]) + float(M["val"][r, i].sum())
+    return float(min(2.0, max(0.0, 0.5 * (tree + float(M["lin_w"] @ net["emb"]) + float(M["lin_b"])))))
+
+
 def confidence_of(conf):
     """0..1: share of labellers who would call a frame with this rule confidence backlit (CONF_CAL)"""
     return None if conf is None else float(np.interp(conf, CONF_CAL[0], CONF_CAL[1]))
@@ -230,6 +290,8 @@ class Backlight:
     quality_measured: float = None   # quality from the measures alone (QUALITY), before the crop network's correction
     crop_term: float = None          # the crop network's correction (labels' 0..10 scale), None when not run
     dark: float = None               # 0..1 the object imaged darker than its surroundings (>= 0.5: 主体偏暗), any cause
+    light: float = None              # learned light level behind the object, 0 none .. 2 clear (None: rules only)
+    net: dict = field(default=None, repr=False)      # body network outputs (rocketrt.bodynet), when it was run
     veto: float = None               # learned veto probability (USE_VETO; None when not run); < VETO_T: vetoed
     judged: bool = True              # False: on the negative list, nothing was judged
     skip: str = None                 # why not judged: SKIP_ZH key ("no_box", "box_small")
@@ -1025,7 +1087,7 @@ RULES = {
 }
 TYPES_ZH = {"glint": "水面反光", "night": "暗场强光源", "haze": "雾化发白", "sun": "太阳/强光源", "sky": "大面积过曝",
             "glow": "辉光剪影", "skyglow": "天空泛白", "subject": "机身背光", "subject_grey": "机身背光", "subject_dark": "机身背光", "subject_warm": "机身背光", "subject_twi": "机身背光",
-            "sun_glare": "太阳/强光源", "glare": "大片强光/光晕"}
+            "sun_glare": "太阳/强光源", "glare": "大片强光/光晕", "light": "背后有光"}
 
 
 def cues(f):
@@ -1220,12 +1282,13 @@ def graded_score(conf, f, quality):
     return float(0.5 + 0.4 * min(1.25, max(0.0, (sev - SEVERITY["lo"]) / (SEVERITY["hi"] - SEVERITY["lo"]))))
 
 
-def analyze(img_bgr, targets=None, attached="auto", width=None, crop_net=None, min_box_frac=None, rgb=None):
+def analyze(img_bgr, targets=None, attached="auto", width=None, crop_net=None, min_box_frac=None, rgb=None, net=None):
     """Full result (score, strongest rule, all rule scores, features). targets: Target list (see targets_from_boxes),
     or rocketrt.detector detections (the box is expected to come with every picture). width: analysis width in pixels (default DEFAULT_WIDTH =
     240, with objects smaller than SMALL_OBJECT_PX there analysed at THUMB_W = 480; pass 480 for the full width).
     crop_net: correct the quality with the crop network (default USE_CROP_NET; see CROP_NET).
     rgb: the picture is RGB, not OpenCV's BGR (default INPUT_RGB).
+    net: rocketrt.bodynet.body_net() outputs of the same picture and box, if already computed (USE_LIGHT needs them).
     Negative list: without an object box, or with a box long side below min_box_frac x the picture height (default
     MIN_BOX_FRAC = 15 %; 0 = judge every size), nothing is judged -- the result has judged False, skip "no_box" /
     "box_small" (SKIP_ZH), score / level / quality None."""
@@ -1256,14 +1319,25 @@ def analyze(img_bgr, targets=None, attached="auto", width=None, crop_net=None, m
             q, issue = quality_with_crop(qm, ct, f, lg)
     rel = f.get("q_rel")
     dark = None if rel is None or rel != rel else float(_ramp(-rel, -DARK_REL - 0.05, -DARK_REL + 0.05))
-    conf, vp = float(c[k]), None
+    conf, vp, light = float(c[k]), None, None
+    if USE_LIGHT and b is not None and _light_model():
+        if net is None:
+            net = _light_model()["body_net"](img_bgr, b.box, rgb)
+        light = light_level(f, lg, c, net)
+        floor = float(np.interp(light, *LIGHT_FLOOR))
+        if floor > conf:
+            conf, k = floor, (k if conf >= 0.2 else "light")
+        cap = float(np.interp(light, *LIGHT_CAP))
+        if f.get("sky_rb", 0.0) <= -BLUE_SIL[0] and f.get("sky_v", 0.0) >= BLUE_SIL[1]:
+            cap = max(cap, c["subject_dark"])
+        conf = min(conf, cap)
     if USE_VETO and conf >= 0.5:
         vp = veto_prob(f)
         if vp < float(_veto_model()["veto_t"]):
             conf = min(conf, VETO_CAP)                     # vetoed: at most "slight"
     # the backlight severity stays on the measured quality it was fitted with
     return Backlight(score=graded_score(conf, f, qm), cue=k, cues=c, feats=f, conf=conf, quality=q, issue=issue,
-                     qfactors=lg, quality_measured=qm, crop_term=ct, dark=dark, veto=vp)
+                     qfactors=lg, quality_measured=qm, crop_term=ct, dark=dark, veto=vp, light=light, net=net)
 
 
 def skip_reason(shape, box, min_box_frac=None):
