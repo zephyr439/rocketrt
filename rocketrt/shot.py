@@ -18,7 +18,7 @@ Video: one ChannelShot per camera, steady numbers (single pictures jump by a few
 The three are separate: the caller decides which of them count for a customer (client 2026-12-21).
 """
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -153,12 +153,15 @@ class ChannelShot:
     distance to the median of the two seconds around, which needs the future: 0.22 -> 0.15 points. A cut in the picture
     or HOLD_S without a box starts afresh. One object per camera; not thread-safe.
     every_s: seconds between judged pictures (update() in between returns the last state); cloud_every_s: how often to look
-    for clouds in the whole picture (None = never, saves about 3 ms each time)."""
+    for clouds in the whole picture (None = never, saves about 3 ms each time). quick_s: the cloud warning looks again this
+    long after a judged picture (about 12 looks a second in all; None = only the judged pictures, slower warnings)."""
     HOLD_S, CLEAR_BAND, DIM_BAND = 1.0, 0.3, 0.12
 
-    def __init__(self, every_s=0.16, cloud_every_s=1.0, alpha=0.4, rgb=None, min_box_frac=None, detect_cuts=True):
+    def __init__(self, every_s=0.16, cloud_every_s=1.0, alpha=0.4, rgb=None, min_box_frac=None, detect_cuts=True, quick_s=0.06):
         self.every_s, self.cloud_every_s, self.alpha, self.rgb, self.min_box_frac = every_s, cloud_every_s, alpha, rgb, min_box_frac
-        self.cuts, self.watch = CutDetector() if detect_cuts else None, CloudWatch()
+        self.cuts, self.watch = CutDetector() if detect_cuts else None, None
+        self.quick_s, self.t_quick = quick_s, None
+        self.watch = self._new_watch()
         self.state, self.t_next = None, None
         self.reset()
 
@@ -169,11 +172,27 @@ class ChannelShot:
         self.t_box = self.t_cloud = self.cloud = self.cloudy = None
         self.watch.reset()
 
+    def _new_watch(self):
+        return CloudWatch() if self.quick_s is None else CloudWatch(need=3, last=4)
+
+    def _quick_look(self, img, box, t):
+        """between two judged pictures: look once more for cloud. Only the body network runs (about 5 ms) and only the
+        warning can change; from the first contact to a hidden body it takes only 0.5-1 s"""
+        s = self.state
+        if self.t_quick is None or t < self.t_quick - 1e-6 or not s.judged or _bl.skip_reason(img.shape, box, self.min_box_frac):
+            return s
+        self.t_quick = t + self.quick_s
+        if self.cuts is not None and self.cuts.update(img):
+            self.reset()
+            return s
+        self.state = replace(s, watch=self.watch.update(body_net(img, box, _bl.INPUT_RGB if self.rgb is None else self.rgb), t))
+        return self.state
+
     def update(self, img, box, t):
         """ShotState; img HxWx3 uint8, box (x0, y0, x1, y1) in pixels or None, t seconds (increasing)"""
         if self.t_next is not None and self.state is not None and self.state.t <= t < self.t_next - 1e-6:
-            return self.state
-        self.t_next = t + self.every_s
+            return self._quick_look(img, box, t)
+        self.t_next, self.t_quick = t + self.every_s, None if self.quick_s is None else t + self.quick_s
         if self.cuts is not None and self.cuts.update(img):
             self.reset()
         look = self.cloud_every_s is not None and (self.t_cloud is None or t - self.t_cloud >= self.cloud_every_s)
@@ -181,7 +200,7 @@ class ChannelShot:
         if not s.judged:
             if self.t_box is not None and t - self.t_box > self.HOLD_S:
                 keep = self.watch                                   # a warning stays on while the rocket is in the cloud
-                self.watch = CloudWatch()
+                self.watch = self._new_watch()
                 self.reset()
                 self.watch = keep
             self.state = ShotState(t, False, skip=s.imaging.skip, watch=self.watch.update(None, t), raw=s)
@@ -199,5 +218,5 @@ class ChannelShot:
             (self.on.add if x >= 0.5 + (-self.DIM_BAND if d in self.on else self.DIM_BAND * (len(self.last3) > 1)) else self.on.discard)(d)
         im = _SteadyImaging(clear=c, unclear=bool(self.unclear), **{d: float(x) for d, x in zip(DIMS, self.ema[1:6])}, raw=s.imaging.raw, on=tuple(d for d in DIMS if d in self.on))
         self.state = ShotState(t, True, backlight=self.bl.backlight_verdict(), imaging=im, occl=float(m[6]), occluded=bool(m[6] >= 0.5),
-                               cloud=self.cloud, cloudy=self.cloudy, watch=self.watch.update(s.imaging.raw, t, clear=s.imaging.clear), raw=s)
+                               cloud=self.cloud, cloudy=self.cloudy, watch=self.watch.update(s.imaging.raw, t), raw=s)
         return self.state
