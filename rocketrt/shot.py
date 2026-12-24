@@ -12,6 +12,8 @@ Video: one ChannelShot per camera, steady numbers (single pictures jump by a few
     ch = ChannelShot()                      # judges about 6 pictures per second, whatever the frame rate
     st = ch.update(img, box, t)             # every frame; box None when the detector found nothing; t in seconds
     st.judged, st.backlight.backlit, st.imaging.clear, st.imaging.unclear, st.imaging.problems_zh, st.occluded
+    st.ready, st.why_zh                     # may be picked as far as the target goes: gone at once when the camera turns away, back when the target stays (过顶)
+    st.shake                                # 晃动: how far the rocket jumps to and fro in the picture, % of its height; smaller = steadier
     st.warning                              # 穿云苗头: the first sign of passing into cloud (rocketrt.cloud.CloudWatch)
     st.as_dict()                            # plain numbers for a log or another program
 
@@ -26,6 +28,7 @@ from . import backlight as _bl
 from .bodynet import body_net
 from .cloud import CloudState, CloudVerdict, CloudWatch, judge_cloud
 from .imaging import DIMS, ImagingVerdict, clear_threshold, judge_imaging
+from .steady import WHY_ZH, ShakeMeter, TargetGate
 
 
 @dataclass
@@ -103,6 +106,9 @@ class ShotState:
     cloud: float = None                          # 0..1 clouds / smoke anywhere in the picture (once a second)
     cloudy: bool = None
     watch: CloudState = None
+    ready: bool = False                          # the target is in view and has stayed (rocketrt.steady.TargetGate), looked at on every frame
+    why: str = "no_target"                       # ok, or why not: no_target, turning, cloud, confirming, small
+    shake: float = None                          # % of the picture height (rocketrt.steady.ShakeMeter); None: less than a second of path
     raw: ShotVerdict = field(default=None, repr=False)      # the last judged picture alone
 
     @property
@@ -110,8 +116,14 @@ class ShotState:
         """穿云苗头 (stays on while the rocket is in the cloud and its box is lost)"""
         return bool(self.watch is not None and self.watch.warning)
 
+    @property
+    def why_zh(self):
+        return WHY_ZH.get(self.why, "")
+
     def as_dict(self):
-        d = dict(t=round(float(self.t), 3), judged=self.judged, warning=self.warning)
+        d = dict(t=round(float(self.t), 3), judged=self.judged, warning=self.warning, ready=self.ready, why=self.why)
+        if self.shake is not None:
+            d["shake"] = round(self.shake, 3)
         if self.judged:
             b, m = self.backlight, self.imaging
             d.update(backlit=bool(b.backlit), backlight=round(float(b.score), 3), confidence=round(float(b.confidence), 3), clear=round(m.clear, 2),
@@ -125,10 +137,12 @@ class ShotState:
     def summary_zh(self):
         w = self.watch.zh if self.watch is not None else ""
         if not self.judged:
-            return w or _bl.SKIP_ZH.get(self.skip, "")
+            return w or (self.why_zh if self.why == "turning" else "") or _bl.SKIP_ZH.get(self.skip, "")
         p = [f"清晰度 {self.imaging.clear:.1f}" + (f"（{'、'.join(self.imaging.problems_zh)}）" if self.imaging.problems_zh else ""),
              self.backlight.level_name, "箭体被遮挡" if self.occluded else "无遮挡"]
-        return " | ".join(p + ([w] if w else []))
+        if self.shake is not None:
+            p.append(f"晃动 {self.shake:.1f}%")
+        return " | ".join(p + ([w] if w else []) + ([self.why_zh] if self.why == "confirming" else []))
 
 
 @dataclass
@@ -154,14 +168,16 @@ class ChannelShot:
     or HOLD_S without a box starts afresh. One object per camera; not thread-safe.
     every_s: seconds between judged pictures (update() in between returns the last state); cloud_every_s: how often to look
     for clouds in the whole picture (None = never, saves about 3 ms each time). quick_s: the cloud warning looks again this
-    long after a judged picture (about 12 looks a second in all; None = only the judged pictures, slower warnings)."""
+    long after a judged picture (about 12 looks a second in all; None = only the judged pictures, slower warnings).
+    gate, shake: ready / why and the shake figure; both look at every frame (about 0.6 ms), so call update() for every frame."""
     HOLD_S, CLEAR_BAND, DIM_BAND = 1.0, 0.3, 0.12
 
-    def __init__(self, every_s=0.16, cloud_every_s=1.0, alpha=0.4, rgb=None, min_box_frac=None, detect_cuts=True, quick_s=0.06):
+    def __init__(self, every_s=0.16, cloud_every_s=1.0, alpha=0.4, rgb=None, min_box_frac=None, detect_cuts=True, quick_s=0.06, gate=True, shake=True):
         self.every_s, self.cloud_every_s, self.alpha, self.rgb, self.min_box_frac = every_s, cloud_every_s, alpha, rgb, min_box_frac
         self.cuts, self.watch = CutDetector() if detect_cuts else None, None
         self.quick_s, self.t_quick = quick_s, None
         self.watch = self._new_watch()
+        self.gate, self.meter = TargetGate() if gate else None, ShakeMeter() if shake else None
         self.state, self.t_next = None, None
         self.reset()
 
@@ -184,17 +200,34 @@ class ChannelShot:
         self.t_quick = t + self.quick_s
         if self.cuts is not None and self.cuts.update(img):
             self.reset()
+            if self.meter is not None:
+                self.meter.reset()
             return s
         self.state = replace(s, watch=self.watch.update(body_net(img, box, _bl.INPUT_RGB if self.rgb is None else self.rgb), t))
         return self.state
 
     def update(self, img, box, t):
         """ShotState; img HxWx3 uint8, box (x0, y0, x1, y1) in pixels or None, t seconds (increasing)"""
+        s = self._judge(img, box, t)
+        k = {}
+        if self.meter is not None:
+            k["shake"] = self.meter.update(img, box, t)
+        if self.gate is not None:
+            k["ready"] = self.gate.update(img, box, t, usable=None if box is None else not _bl.skip_reason(img.shape, box, self.min_box_frac), cloud=s.warning)
+            k["why"] = self.gate.why
+        else:
+            k["ready"], k["why"] = s.judged, "ok" if s.judged else "no_target"
+        self.state = replace(s, **k)
+        return self.state
+
+    def _judge(self, img, box, t):
         if self.t_next is not None and self.state is not None and self.state.t <= t < self.t_next - 1e-6:
             return self._quick_look(img, box, t)
         self.t_next, self.t_quick = t + self.every_s, None if self.quick_s is None else t + self.quick_s
         if self.cuts is not None and self.cuts.update(img):
             self.reset()
+            if self.meter is not None:
+                self.meter.reset()
         look = self.cloud_every_s is not None and (self.t_cloud is None or t - self.t_cloud >= self.cloud_every_s)
         s = judge_shot(img, box, rgb=self.rgb, min_box_frac=self.min_box_frac, with_cloud=look)
         if not s.judged:
