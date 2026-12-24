@@ -132,6 +132,8 @@ class ShotState:
             b, m = self.backlight, self.imaging
             d.update(backlit=bool(b.backlit), backlight=round(float(b.score), 3), confidence=round(float(b.confidence), 3), clear=round(m.clear, 2),
                      unclear=bool(m.unclear), **{k: round(getattr(m, k), 3) for k in DIMS}, occl=round(self.occl, 3), occluded=bool(self.occluded))
+            if m.soft is not None:
+                d["soft"] = round(m.soft, 2)
             if self.cloud is not None:
                 d["cloud"] = round(float(self.cloud), 3)
         else:
@@ -262,7 +264,7 @@ class ChannelShot:
         self.unclear = c < thr if self.unclear is None else c < thr + (self.CLEAR_BAND if self.unclear else -self.CLEAR_BAND)
         for d, x in zip(DIMS, self.ema[1:]):
             (self.on.add if x >= 0.5 + (-self.DIM_BAND if d in self.on else self.DIM_BAND * (len(self.last3) > 1)) else self.on.discard)(d)
-        im = _SteadyImaging(clear=c, unclear=bool(self.unclear), **{d: float(x) for d, x in zip(DIMS, self.ema[1:6])}, raw=s.imaging.raw, on=tuple(d for d in DIMS if d in self.on))
+        im = _SteadyImaging(clear=c, unclear=bool(self.unclear), **{d: float(x) for d, x in zip(DIMS, self.ema[1:6])}, raw=s.imaging.raw, soft=s.imaging.soft, on=tuple(d for d in DIMS if d in self.on))
         self.state = ShotState(t, True, backlight=self.bl.backlight_verdict(), imaging=im, occl=float(m[6]), occluded=bool(m[6] >= 0.5),
                                cloud=self.cloud, cloudy=self.cloudy, watch=self.watch.update(s.imaging.raw, t), raw=s)
         return self.state

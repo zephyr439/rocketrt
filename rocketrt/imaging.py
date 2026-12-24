@@ -17,6 +17,7 @@ Fitted on AI-labelled development frames (labellers are AI models, not people): 
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from . import backlight as _bl
@@ -39,6 +40,7 @@ class ImagingVerdict:
     contrast: float = None
     blur: float = None
     detail: float = None
+    soft: float = None               # edge width in pixels of a 1080-line picture (edge_width): out of focus from about 3
     raw: dict = field(default_factory=dict)      # body network outputs (labels' units), incl. occl for rocketrt.cloud
 
     def dims(self):
@@ -99,6 +101,63 @@ def features(bl, net):
     return np.where(np.isfinite(x), x, M["fill"])
 
 
+# out of focus: edge width (pixels of a 1080-line picture, as edge_width() reads it) -> the clarity cannot be higher than, the blur not lower than
+SOFT_CLEAR = ((2.5, 10.0), (3.2, 8.0), (4.5, 5.8), (7.0, 3.5), (10.0, 2.0))
+SOFT_BLUR = ((2.5, 0.0), (3.2, 0.25), (4.3, 0.5), (7.0, 0.9), (9.0, 1.0))
+
+
+def edge_width(img, box, side=560):
+    """How soft the body's sharpest outlines are, in pixels of a 1080-line picture: about 1 = sharp, 2-2.5 = an enlarged standard
+    definition picture, 3 = slightly out of focus, 5 and more = clearly (a Gaussian of 3 / 6 / 12 pixels reads 3 / 5 / 8); None: too small.
+    The body network sees the rocket shrunk to 192 pixels, so a LARGE rocket out of focus looks sharp to it; this looks at the
+    picture's own pixels, in the middle `side` x `side` pixels of the box. Blurring an edge once more with a known width lowers its
+    gradient by a factor that gives the width it had already: independent of contrast, darkness and haze. About 1.5 ms."""
+    h, w = img.shape[:2]
+    x0, y0, x1, y1 = box
+    m = max(12.0, 0.15 * min(x1 - x0, y1 - y0))
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    a, b = min((x1 - x0) / 2 + m, side / 2), min((y1 - y0) / 2 + 0.6 * m, side / 2)
+    X0, Y0, X1, Y1 = int(max(0, cx - a)), int(max(0, cy - b)), int(min(w, cx + a)), int(min(h, cy + b, y1 - 0.03 * (y1 - y0)))
+    if X1 - X0 < 16 or Y1 - Y0 < 16:
+        return None
+    G, got = [cv2.GaussianBlur(np.ascontiguousarray(img[Y0:Y1, X0:X1, 1]).astype(np.float32), (0, 0), 0.7)], []
+    for ax in (0, 1):                                                      # edges across, edges along
+        width = strength = None
+        for lv in range(4):                                                # wide edges are measured in smaller copies
+            if lv >= len(G):
+                if min(G[-1].shape) < 24:
+                    break
+                G.append(cv2.resize(G[-1], (G[-1].shape[1] // 2, G[-1].shape[0] // 2), interpolation=cv2.INTER_AREA))
+            v = _edge_level(G[lv], ax)
+            if v is None:
+                break
+            width, strength = v[0] * 2 ** lv, strength or v[1]
+            if v[0] < 2.2:
+                break
+        if width is not None:
+            got.append((width, strength))
+    if not got:
+        return None
+    top = max(g[1] for g in got)
+    return float(max(g[0] for g in got if g[1] >= 0.35 * top)) * 1080.0 / h        # a direction with only faint edges says nothing
+
+
+def _edge_level(g, ax, s0=1.5):
+    d = dict(ddepth=cv2.CV_32F, dx=1 - ax, dy=ax, scale=0.125)
+    a, c = np.abs(cv2.Sobel(g, **d)), np.abs(cv2.Sobel(cv2.GaussianBlur(g, (0, 0), s0), **d))
+    peak = a >= cv2.dilate(a, np.ones((1, 5) if ax == 0 else (5, 1), np.uint8)) - 1e-6
+    v = a[peak]
+    n = int(min(max(20, 0.5 * g.shape[ax]), v.size))
+    if n < 12:
+        return None
+    t = max(float(np.partition(v, -n)[-n]), 0.7)
+    q = peak & (a >= t)
+    if int(q.sum()) < 12:
+        return None
+    r2 = np.maximum(a[q] / np.maximum(c[q], 1e-3), 1.0005) ** 2
+    return float(np.sqrt(max(np.percentile(s0 ** 2 / (r2 - 1), 35) - 0.49, 0.0))), t
+
+
 def judge_imaging(img, box, bl=None, net=None, rgb=None, min_box_frac=None):
     """ImagingVerdict of one picture. img HxWx3 uint8, BGR (rgb=True: RGB; default as backlight.INPUT_RGB). box: the
     rocket body, xyxy pixels. bl: backlight.analyze() result of the same picture, net: bodynet.body_net() outputs, if
@@ -117,5 +176,9 @@ def judge_imaging(img, box, bl=None, net=None, rgb=None, min_box_frac=None):
     for j, o in enumerate(M["outs"]):
         s = float(np.interp(p[j], M["cal_x"][j], M["cal_y"][j]))
         setattr(v, o, s)
+    v.soft = edge_width(img, box)
+    if v.soft is not None and v.soft > SOFT_CLEAR[0][0]:
+        v.clear = min(v.clear, float(np.interp(v.soft, *zip(*SOFT_CLEAR))))
+        v.blur = max(v.blur, float(np.interp(v.soft, *zip(*SOFT_BLUR))))
     v.unclear = bool(v.clear < float(M["clear_thr"]))
     return v
