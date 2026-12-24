@@ -46,14 +46,20 @@ def slim(d):
     return {k: (round(d[k], 3) if isinstance(d[k], float) else d[k]) for k in KEEP if d.get(k) is not None}
 
 
-def media(clip, t0, seconds, width, crf):
-    """(webm, first picture as jpg), base64"""
+def media(clip, t0, seconds, width, crf, base_dir):
+    """[webm, first picture as jpg, mp4], base64: Chromium and Firefox on Linux play VP9 without extra codecs, iPhones want H.264"""
     vf = f"scale={width}:-2:flags=area,fps=25"
     webm = subprocess.run([FFMPEG, "-v", "error", "-ss", str(t0), "-t", str(seconds), "-i", str(clip), "-an", "-vf", vf, "-c:v", "libvpx-vp9", "-crf", str(crf), "-b:v", "0",
                            "-row-mt", "1", "-threads", "4", "-cpu-used", "3", "-pix_fmt", "yuv420p", "-f", "webm", "pipe:1"], check=True, capture_output=True).stdout
     jpg = subprocess.run([FFMPEG, "-v", "error", "-ss", str(t0), "-i", str(clip), "-frames:v", "1", "-vf", f"scale={width}:-2:flags=area", "-q:v", "6", "-f", "mjpeg", "pipe:1"],
                          check=True, capture_output=True).stdout
-    return ["data:video/webm;base64," + base64.b64encode(webm).decode(), "data:image/jpeg;base64," + base64.b64encode(jpg).decode()]
+    mp4 = base_dir / f"_{os.getpid()}.mp4"                                    # mp4 needs a real file
+    subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", str(t0), "-t", str(seconds), "-i", str(clip), "-an", "-vf", vf, "-c:v", "libx264", "-crf", str(crf - 4), "-preset", "slow", "-threads", "4",
+                    "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(mp4)], check=True)
+    b64 = lambda b: base64.b64encode(b).decode()
+    out = [b64(webm), "data:image/jpeg;base64," + b64(jpg), b64(mp4.read_bytes())]
+    mp4.unlink()
+    return out
 
 
 def config():
@@ -76,13 +82,13 @@ def main(spec, out, reuse=None):
             print("left out, no steady target:", c["clip"])
             continue
         v = {k: float(np.median([d[k] for d in J if d.get(k) is not None])) for k in P.CURVES if any(d.get(k) is not None for d in J)}
-        items.append(dict(v={**slim(v), "judged": True, "ready": True, "warning": False}, m=media(base / c["clip"], t0, sec, 640, c.get("crf", 30)), src=c.get("name", "")))
+        items.append(dict(v={**slim(v), "judged": True, "ready": True, "warning": False}, m=media(base / c["clip"], t0, sec, 640, c.get("crf", 30), base), src=c.get("name", "")))
         print(n, c["clip"], {k: round(x, 2) for k, x in v.items()}, len(items[-1]["m"][0]) // 1024, "KB", flush=True)
     T = float(S.get("channel_seconds", 15))
     for n, c in enumerate(S.get("channels", [])):
         t0 = float(c.get("t0", 0))
         R = [(round(t - t0, 3), slim(d)) for t, d in measure(base / c["clip"], load(c["boxes"]), t0 + T) if t >= t0]
-        chans.append(dict(name=c.get("name", f"{n + 1} 号机位"), rows=R, m=media(base / c["clip"], t0, T, 480, c.get("crf", 34))))
+        chans.append(dict(name=c.get("name", f"{n + 1} 号机位"), rows=R, m=media(base / c["clip"], t0, T, 480, c.get("crf", 34), base)))
         print("channel", n, len(R), len(chans[-1]["m"][0]) // 1024, "KB", flush=True)
     D = dict(items=items, channels=chans, seconds=T)
     (base / "board_data.json").write_text(json.dumps(D, ensure_ascii=False), encoding="utf-8")

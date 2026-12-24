@@ -141,7 +141,9 @@ $('#file').onchange = async e => { try { const o = JSON.parse(await e.target.fil
 
 // ---- pieces of the page
 const seen = new IntersectionObserver(L => L.forEach(e => e.isIntersecting ? e.target.play().catch(() => 0) : e.target.pause()), { rootMargin: '80px' });
-function movie(m, watch = true) { const v = el('video', { muted: true, loop: watch, playsinline: true, preload: 'auto', poster: m[1], src: m[0] }); v.muted = true; if (watch) seen.observe(v); return v; }
+const VP9 = document.createElement('video').canPlayType('video/webm; codecs="vp9"') === 'probably' && !/iPhone|iPad|Macintosh.*Version\/.*Safari/.test(navigator.userAgent);
+function url(m) { if (!m.url) { const b = atob(VP9 ? m[0] : m[2]), a = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) a[i] = b.charCodeAt(i); m.url = URL.createObjectURL(new Blob([a], { type: VP9 ? 'video/webm' : 'video/mp4' })); } return m.url; }
+function movie(m, watch = true) { const v = el('video', { muted: true, loop: watch, playsinline: true, preload: 'auto', poster: m[1], src: url(m) }); v.muted = true; if (watch) seen.observe(v); return v; }
 function bar(s) {
   const b = el('div', { class: 'bar', role: 'img', 'aria-label': `得分 ${s.total.toFixed(0)}` }), sum = Object.values(s.costs).reduce((a, x) => a + x, 0), f = Math.max(100, sum);
   if (s.total > 0) b.append(el('i', { style: `width:${s.total / f * 100}%;background:var(--rest)` }));
