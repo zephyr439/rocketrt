@@ -198,7 +198,7 @@ function pair(v) {
 // ---- 3 questions
 let quiz = null, ask = null; const NQ = 15;
 function questions(v) {
-  const box = el('div'); v.append(el('h2', { text: '答题定侧重' }), el('p', { class: 'dim', text: `不用想分数。每次看两路画面，点你会播的那一路，${NQ} 题左右就能算出你的侧重点。几个人各答一遍，还能看出大家的标准差在哪。` }), box);
+  const box = el('div'); v.append(el('h2', { text: '答题定侧重' }), el('p', { class: 'dim', text: `不用想分数。每次看两路画面，点你会播的那一路，${NQ} 题左右就能算出你的侧重点。几个人各答一遍，还能到“多人对比”里看大家的标准差在哪。` }), box);
   function start() { quiz = new Quiz(I.map(x => x.v), Math.floor(Math.random() * 1e9)); ask = quiz.next(); paint(); }
   function paint() {
     box.replaceChildren(); if (!quiz) { box.append(el('button', { class: 'main', text: '开始', on: { click: start } })); return; }
@@ -213,6 +213,25 @@ function questions(v) {
       el('div', { class: 'tools', style: 'margin-top:14px' }, el('button', { class: 'main', text: '用这个设置', on: { click: () => { pref = { name: '答题得出', points: { ...w }, veto: { ...pref.veto }, answers: quiz.log.map(([i, j, a]) => [i + 1, j + 1, a]) }; keep(); sync(); tab = 'rank'; tabs(); draw(true); say('已用上'); } } }), el('button', { text: '再答 5 题', on: { click: () => { quiz.more = true; paint(); } } }), el('button', { text: '重新开始', on: { click: start } }))));
   }
   paint(); return () => {};
+}
+
+// ---- several people
+const CREW = 'shot-preference-people-1'; let crew = []; try { crew = JSON.parse(localStorage.getItem(CREW)) || []; } catch (e) {}
+function people(v) {
+  const save = () => { try { localStorage.setItem(CREW, JSON.stringify(crew)); } catch (e) {} }, box = el('div'), nm = el('input', { type: 'text', placeholder: '名字或岗位', 'aria-label': '名字或岗位', style: 'padding:6px 10px;border:1px solid var(--line);border-radius:6px;background:var(--surface);width:9em' }), f = el('input', { type: 'file', multiple: true, accept: '.json,application/json', hidden: true });
+  const add = (n, p) => { crew = crew.filter(c => c.name !== n); crew.push({ name: n, points: { ...p } }); save(); show2(); };
+  f.addEventListener('change', async () => { let bad = 0; for (const x of f.files) try { const o = JSON.parse(await x.text()); if (!o.points) throw 0; add(x.name.replace(/\.json$/i, '').replace(/^偏好[_ -]?/, '') || o.name, o.points); } catch (e) { bad++; } f.value = ''; if (bad) say(`${bad} 个文件不是评分设置`); });
+  v.append(el('h2', { text: '多人对比' }), el('p', { class: 'dim', text: '每个人各自答题或调滑块，再放到一起看：谁更看重什么，哪些画面大家会选得不一样。统一标准时，从分歧最大的一项谈起。' }), el('div', { class: 'tools' }, nm, el('button', { class: 'main', text: '把现在的设置记到这个人名下', on: { click: () => { const n = nm.value.trim(); if (!n) { say('先写名字或岗位'); nm.focus(); return; } add(n, pref.points); nm.value = ''; } } }), el('button', { text: '导入几个人的设置', on: { click: () => f.click() } }), f, el('button', { text: '清空', on: { click: () => { crew = []; save(); show2(); } } })), box);
+  function show2() {
+    box.replaceChildren(); if (crew.length < 2) { box.append(el('div', { class: 'panel dim', text: crew.length ? `已有：${crew[0].name}。再加一个人就能对比。` : '还没有人。至少要两个人才能对比。' })); return; }
+    const mx = Math.max(...crew.flatMap(c => MAIN.map(k => c.points[k] || 0)), 1), spread = k => { const x = crew.map(c => c.points[k] || 0); return Math.max(...x) - Math.min(...x); }, top = [...MAIN].sort((a, b) => spread(b) - spread(a));
+    const tb = el('table', {}, el('tr', {}, el('th', { text: '看重的方面' }), ...crew.map(c => el('th', { text: c.name })), el('th', { class: 'r', text: '最多差' })), ...top.map(k => el('tr', {}, el('td', { style: 'white-space:nowrap', text: WANT[k] }), ...crew.map(c => { const p = Math.round(c.points[k] || 0); return el('td', { style: 'min-width:110px' }, el('div', { style: 'display:flex;align-items:center;gap:6px' }, el('div', { style: `height:10px;border-radius:0 4px 4px 0;background:${COL(k)};width:${p / mx * 70}px` }), String(p))); }), el('td', { class: 'r', text: Math.round(spread(k)) }))));
+    let n = 0, clash = []; const P = crew.map(c => ({ points: c.points, veto: {} })); for (let i = 0; i < I.length; i++) for (let j = i + 1; j < I.length; j++) { const g = P.map(p => score(I[i].v, p).raw - score(I[j].v, p).raw); if (g.every(x => Math.abs(x) < 5)) continue; n++; const a = Math.max(...g), b = -Math.min(...g); if (a >= 5 && b >= 5) clash.push([Math.min(a, b), i, j, g]); } clash.sort((a, b) => b[0] - a[0]);
+    box.append(el('div', { class: 'panel scroll' }, el('div', { class: 'say', text: `分歧最大的是“${WANT[top[0]]}”。${n} 组分得出高低的画面里，有 ${clash.length} 组（${Math.round(clash.length / n * 100)}%）大家会选得不一样` }), tb));
+    const used = new Set(), pick = []; for (const c of clash) if (!used.has(c[1]) && !used.has(c[2])) { pick.push(c); used.add(c[1]); used.add(c[2]); if (pick.length === 3) break; }
+    if (pick.length) box.append(el('h2', { style: 'margin-top:18px', text: '分歧最大的几组' })); pick.forEach(([, i, j, g]) => { const who = q => crew.filter((c, m) => q * g[m] >= 5).map(c => c.name).join('、'), one = (i, q) => el('div', { class: 'card' }, el('div', { class: 'pic' }, movie(I[i].m)), el('div', { class: 'b' }, el('b', { text: `选这路：${who(q)}` }), el('div', { class: 'num', text: nums(I[i].v) }))); box.append(el('div', { class: 'pair' }, one(i, 1), one(j, -1))); });
+  }
+  show2(); return () => {};
 }
 
 // ---- 4 cameras over time
@@ -239,7 +258,7 @@ function replay(v) {
 }
 
 // ---- tabs
-const TABS = { rank: ['排名', rank], pair: ['二选一', pair], ask: ['答题定侧重', questions], play: ['多路回放', replay] }; if (!C.length) delete TABS.play; let paint = () => {};
+const TABS = { rank: ['排名', rank], pair: ['二选一', pair], ask: ['答题定侧重', questions], crew: ['多人对比', people], play: ['多路回放', replay] }; if (!C.length) delete TABS.play; let paint = () => {};
 function tabs() { $('#tabs').replaceChildren(...Object.entries(TABS).map(([k, t]) => el('button', { role: 'tab', 'aria-selected': String(k === tab), text: t[0], on: { click: () => { tab = k; tabs(); draw(true); } } }))); }
 function draw(fresh) { if (fresh) { stop(); stop = () => {}; seen.disconnect(); $('#view').replaceChildren(); paint = TABS[tab][1]($('#view')); } else paint(); }
 document.title = DATA.title; $('#title').textContent = DATA.title; if (DATA.note) $('header').append(el('p', { class: 'dim', style: 'font-size:13px', text: DATA.note })); if (innerWidth <= 900) $('#set').open = false; sync(); tabs(); draw(true);

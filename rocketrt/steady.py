@@ -28,6 +28,7 @@ class ShakeMeter:
     where to look: a detector's box jumps by itself. Needs every frame (a camera's 25-60 per second); repeated frames are
     left out. One object per camera."""
     WIN_S, MIN_S, GAP_S, DEG = 2.0, 1.0, 0.25, 3
+    EASE_S = 0.7                                # the figure follows with this delay (large swings make it jump otherwise)
     JUMP = 0.25                                 # a step of more than this part of the picture height is another shot, not a shake
     SIDE = 96                                   # the piece around the body is measured at SIDE x SIDE
 
@@ -117,7 +118,9 @@ class ShakeMeter:
         if t - p[0, 0] >= self.MIN_S and len(p) >= 10:
             V = np.vander((p[:, 0] - p[0, 0]) / (t - p[0, 0]) * 2 - 1, self.DEG + 1)
             q = p[:, 1:] - V @ np.linalg.lstsq(V, p[:, 1:], rcond=None)[0]
-            self.value = float(np.sqrt((q ** 2).sum(axis=1).mean()) / img.shape[0] * 100)
+            v = float(np.sqrt((q ** 2).sum(axis=1).mean()) / img.shape[0] * 100)
+            self.value = v if self.value is None else self.value + (v - self.value) * (1 - np.exp(-(t - self.t_val) / self.EASE_S))
+            self.value, self.t_val = float(self.value), t
         return self.value
 
     def _box_step(self, box, h):

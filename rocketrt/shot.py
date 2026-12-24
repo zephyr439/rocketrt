@@ -26,7 +26,7 @@ import numpy as np
 
 from . import backlight as _bl
 from .bodynet import body_net
-from .cloud import CloudState, CloudVerdict, CloudWatch, judge_cloud
+from .cloud import CloudState, CloudVerdict, CloudWatch, _get_model as _cloud_model, judge_cloud
 from .imaging import DIMS, ImagingVerdict, clear_threshold, judge_imaging
 from .steady import WHY_ZH, ShakeMeter, TargetGate
 
@@ -174,7 +174,7 @@ class ChannelShot:
     for clouds in the whole picture (None = never, saves about 3 ms each time). quick_s: the cloud warning looks again this
     long after a judged picture (about 12 looks a second in all; None = only the judged pictures, slower warnings).
     gate, shake: ready / why and the shake figure; both look at every frame (about 0.6 ms), so call update() for every frame."""
-    HOLD_S, CLEAR_BAND, DIM_BAND, EDGE_FREE = 1.0, 0.3, 0.12, 0.03
+    HOLD_S, CLEAR_BAND, DIM_BAND, EDGE_FREE, GEO_S = 1.0, 0.3, 0.12, 0.04, 0.8
 
     def __init__(self, every_s=0.16, cloud_every_s=1.0, alpha=0.4, rgb=None, min_box_frac=None, detect_cuts=True, quick_s=0.06, gate=True, shake=True):
         self.every_s, self.cloud_every_s, self.alpha, self.rgb, self.min_box_frac = every_s, cloud_every_s, alpha, rgb, min_box_frac
@@ -182,7 +182,7 @@ class ChannelShot:
         self.quick_s, self.t_quick = quick_s, None
         self.watch = self._new_watch()
         self.gate, self.meter = TargetGate() if gate else None, ShakeMeter() if shake else None
-        self.state, self.t_next = None, None
+        self.state, self.t_next, self.geo = None, None, deque()
         self.reset()
 
     def reset(self):
@@ -190,6 +190,7 @@ class ChannelShot:
         self.bl = _bl.ChannelJudge(every=1, rgb=self.rgb, min_box_frac=self.min_box_frac)
         self.last3, self.ema, self.unclear, self.on = deque(maxlen=3), None, None, set()
         self.t_box = self.t_cloud = self.cloud = self.cloudy = None
+        self.cloud3 = deque(maxlen=3)
         self.watch.reset()
 
     def _new_watch(self):
@@ -221,11 +222,12 @@ class ChannelShot:
             k["why"] = self.gate.why
         else:
             k["ready"], k["why"] = s.judged, "ok" if s.judged else "no_target"
-        k["size"] = k["edge"] = None
+        while self.geo and t - self.geo[0][0] > self.GEO_S:
+            self.geo.popleft()
         if box is not None:
             h, w = img.shape[:2]
-            k["size"] = float(max(box[2] - box[0], box[3] - box[1])) / h
-            k["edge"] = float(np.clip(1 - min(box[0], box[1], w - box[2], h - box[3]) / (self.EDGE_FREE * h), 0, 1))
+            self.geo.append((t, max(box[2] - box[0], box[3] - box[1]) / h, np.clip(1 - min(box[0], box[1], w - box[2], h - box[3]) / (self.EDGE_FREE * h), 0, 1)))
+        k["size"], k["edge"] = np.median(np.array(self.geo)[:, 1:], axis=0).tolist() if self.geo and box is not None else (None, None)
         self.state = replace(s, **k)
         return self.state
 
@@ -249,7 +251,9 @@ class ChannelShot:
             return self.state
         self.t_box = t
         if look:
-            self.t_cloud, self.cloud, self.cloudy = t, s.cloud.cloud, s.cloud.cloudy
+            self.cloud3.append(s.cloud.cloud)                                # one look a second, the median of three
+            self.t_cloud, self.cloud = t, float(np.median(self.cloud3))
+            self.cloudy = bool(self.cloud >= float(_cloud_model()["cloud_thr"]))
         self.bl.feed(s.analysis)
         self.last3.append([s.imaging.clear, *(getattr(s.imaging, d) for d in DIMS), s.cloud.occl])
         m = np.median(np.array(self.last3), axis=0)
