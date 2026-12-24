@@ -40,7 +40,7 @@ class ImagingVerdict:
     contrast: float = None
     blur: float = None
     detail: float = None
-    soft: float = None               # edge width in pixels of a 1080-line picture (edge_width): out of focus from about 3
+    soft: float = None               # edge width in pixels of a 1080-line picture (edge_width): out of focus from about 4
     raw: dict = field(default_factory=dict)      # body network outputs (labels' units), incl. occl for rocketrt.cloud
 
     def dims(self):
@@ -102,15 +102,16 @@ def features(bl, net):
 
 
 # out of focus: edge width (pixels of a 1080-line picture, as edge_width() reads it) -> the clarity cannot be higher than, the blur not lower than
-SOFT_CLEAR = ((2.5, 10.0), (3.2, 8.0), (4.5, 5.8), (7.0, 3.5), (10.0, 2.0))
-SOFT_BLUR = ((2.5, 0.0), (3.2, 0.25), (4.3, 0.5), (7.0, 0.9), (9.0, 1.0))
+SOFT_CLEAR = ((3.6, 10.0), (4.2, 8.0), (5.5, 5.8), (8.0, 3.5), (11.0, 2.0))
+SOFT_BLUR = ((3.6, 0.0), (4.2, 0.25), (5.2, 0.5), (8.0, 0.9), (10.0, 1.0))
 
 
 def edge_width(img, box, side=560):
-    """How soft the body's sharpest outlines are, in pixels of a 1080-line picture: about 1 = sharp, 2-2.5 = an enlarged standard
-    definition picture, 3 = slightly out of focus, 5 and more = clearly (a Gaussian of 3 / 6 / 12 pixels reads 3 / 5 / 8); None: too small.
+    """How soft the body's outlines are, in pixels of a 1080-line picture: 1-1.5 = sharp, 2.5 = an enlarged standard definition
+    picture, above about 4 = out of focus or smeared (a Gaussian of 3 / 6 / 12 pixels reads 3 / 6 / 9.5); None: too small.
     The body network sees the rocket shrunk to 192 pixels, so a LARGE rocket out of focus looks sharp to it; this looks at the
-    picture's own pixels, in the middle `side` x `side` pixels of the box. Blurring an edge once more with a known width lowers its
+    picture's own pixels, in the middle `side` x `side` pixels of the box. The edges are those with the most contrast over several
+    pixels (outlines, bands; not the texture a video codec leaves). Blurring an edge once more with a known width lowers its
     gradient by a factor that gives the width it had already: independent of contrast, darkness and haze. About 1.5 ms."""
     h, w = img.shape[:2]
     x0, y0, x1, y1 = box
@@ -142,19 +143,22 @@ def edge_width(img, box, side=560):
     return float(max(g[0] for g in got if g[1] >= 0.35 * top)) * 1080.0 / h        # a direction with only faint edges says nothing
 
 
-def _edge_level(g, ax, s0=1.5):
+def _edge_level(g, ax, s0=1.5, coarse=3.0):
     d = dict(ddepth=cv2.CV_32F, dx=1 - ax, dy=ax, scale=0.125)
-    a, c = np.abs(cv2.Sobel(g, **d)), np.abs(cv2.Sobel(cv2.GaussianBlur(g, (0, 0), s0), **d))
-    peak = a >= cv2.dilate(a, np.ones((1, 5) if ax == 0 else (5, 1), np.uint8)) - 1e-6
-    v = a[peak]
+    far = np.abs(cv2.Sobel(cv2.GaussianBlur(g, (0, 0), coarse), **d))
+    peak = far >= cv2.dilate(far, np.ones((1, 9) if ax == 0 else (9, 1), np.uint8)) - 1e-6
+    v = far[peak]
     n = int(min(max(20, 0.5 * g.shape[ax]), v.size))
     if n < 12:
         return None
-    t = max(float(np.partition(v, -n)[-n]), 0.7)
-    q = peak & (a >= t)
+    t = max(float(np.partition(v, -n)[-n]), 0.35)
+    q = peak & (far >= t)
     if int(q.sum()) < 12:
         return None
-    r2 = np.maximum(a[q] / np.maximum(c[q], 1e-3), 1.0005) ** 2
+    near = np.ones((1, 7) if ax == 0 else (7, 1), np.uint8)                 # the steepest step next to each edge, as it is and blurred once more
+    a = cv2.dilate(np.abs(cv2.Sobel(g, **d)), near)[q]
+    c = cv2.dilate(np.abs(cv2.Sobel(cv2.GaussianBlur(g, (0, 0), s0), **d)), near)[q]
+    r2 = np.maximum(a / np.maximum(c, 1e-3), 1.0005) ** 2
     return float(np.sqrt(max(np.percentile(s0 ** 2 / (r2 - 1), 35) - 0.49, 0.0))), t
 
 
