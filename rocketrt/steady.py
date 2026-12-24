@@ -16,6 +16,11 @@ def _grey(img, ky, kx):
     return np.ascontiguousarray(img[::ky, ::kx, 1] if img.ndim == 3 else img[::ky, ::kx])
 
 
+def _mid(b):
+    """centre and long side of a box"""
+    return np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]), float(max(b[2] - b[0], b[3] - b[1]))
+
+
 class ShakeMeter:
     """How far the rocket jumps to and fro in the picture: root mean square distance from its own smooth path over the last
     WIN_S seconds, in % of the picture height (0.1 = about one pixel at 1080 lines). Climbing through the picture, a steady
@@ -23,6 +28,7 @@ class ShakeMeter:
     where to look: a detector's box jumps by itself. Needs every frame (a camera's 25-60 per second); repeated frames are
     left out. One object per camera."""
     WIN_S, MIN_S, GAP_S, DEG = 2.0, 1.0, 0.25, 3
+    JUMP = 0.25                                 # a step of more than this part of the picture height is another shot, not a shake
     SIDE = 96                                   # the piece around the body is measured at SIDE x SIDE
 
     def __init__(self):
@@ -30,7 +36,7 @@ class ShakeMeter:
         self.reset()
 
     def reset(self):
-        self.path, self.piece, self.pos, self.value, self.t_box = deque(), None, np.zeros(2), None, None
+        self.path, self.piece, self.pos, self.value, self.t_box, self.mid = deque(), None, np.zeros(2), None, None, None
 
     def _cut(self, img, rect):
         x0, y0, x1, y1 = rect
@@ -87,18 +93,22 @@ class ShakeMeter:
         if self.piece is None:
             if rect is not None:
                 self._start(img, rect, t)
+                self.mid = _mid(box)
             return self.value
         r, a = self.piece
         b = self._cut(img, r)
         if float(np.abs(b - a).max()) < 1.0:                                    # the same frame again (25 shown as 50 per second)
             return self.value
         d = self._align(a, b)
-        if d is None:                                                           # not the same thing any more: a cut, a hidden body
-            self.reset()
-            if rect is not None:
-                self._start(img, rect, t)
-            return self.value
-        self.pos = self.pos + d * [(r[2] - r[0]) / self.SIDE, (r[3] - r[1]) / self.SIDE]
+        if d is not None:
+            step = d * [(r[2] - r[0]) / self.SIDE, (r[3] - r[1]) / self.SIDE]
+        else:                                                                   # smeared or thrown out of the piece by a violent shake: the box is
+            step = self._box_step(box, img.shape[0])                            # good enough then (its own jitter is far smaller)
+            if step is None:                                                    # leave this frame out; after GAP_S of them it is another shot, or
+                return self.value                                               # the body is hidden, and the path starts again
+        if box is not None:
+            self.mid = _mid(box)
+        self.pos = self.pos + step
         self.path.append((t, *self.pos))
         while t - self.path[0][0] > self.WIN_S:
             self.path.popleft()
@@ -109,6 +119,13 @@ class ShakeMeter:
             q = p[:, 1:] - V @ np.linalg.lstsq(V, p[:, 1:], rcond=None)[0]
             self.value = float(np.sqrt((q ** 2).sum(axis=1).mean()) / img.shape[0] * 100)
         return self.value
+
+    def _box_step(self, box, h):
+        """how far the box has moved since the picture before, or None when it cannot be the same body"""
+        if box is None or self.mid is None:
+            return None
+        c, b = _mid(box), self.mid
+        return c[0] - b[0] if np.hypot(*(c[0] - b[0])) < self.JUMP * h and 0.7 < c[1] / b[1] < 1.4 else None
 
     def _start(self, img, rect, t):
         self.piece, self.t_box = (rect, self._cut(img, rect)), t
@@ -154,8 +171,8 @@ class TargetGate:
         if self.since is None:
             self.since = t
         if self.ready:
-            if here and self._same(self._mid(box), self.last, t - self.t_seen, h):
-                self.t_seen, self.last = t, self._mid(box)
+            if here and self._same(_mid(box), self.last, t - self.t_seen, h):
+                self.t_seen, self.last = t, _mid(box)
                 self.prev = None
                 return True
             if t - self.t_seen <= self.LOST_S:
@@ -165,7 +182,7 @@ class TargetGate:
             self.moves.clear()
         turning = self._turning(img, t)
         if here:
-            c = self._mid(box)
+            c = _mid(box)
             if self.run:
                 a = next(r for r in reversed(self.run) if r[2])
                 if t - a[0] > self.LOST_S or not self._same(c, a[1:3], t - a[0], h):
@@ -174,14 +191,10 @@ class TargetGate:
         elif self.run:
             self.run.append((t, None, 0))
         if self.run and self._back(t, h):
-            self.ready, self.why, self.since, self.t_seen, self.last, self.prev = True, "ok", t, t, self._mid(box), None
+            self.ready, self.why, self.since, self.t_seen, self.last, self.prev = True, "ok", t, t, _mid(box), None
             return True
         self.why = "confirming" if self.run and here else "cloud" if cloud else "turning" if turning else "small" if box is not None else "no_target"
         return False
-
-    @staticmethod
-    def _mid(b):
-        return np.array([(b[0] + b[2]) / 2, (b[1] + b[3]) / 2]), float(max(b[2] - b[0], b[3] - b[1]))
 
     def _same(self, a, b, dt, h):
         """can the box have moved from b to a in dt seconds?"""

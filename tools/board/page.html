@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>精选画面评分</title>
+<style>
+:root{color-scheme:light;--bg:#f4f5f7;--surface:#fff;--ink:#191919;--ink2:#5d6166;--line:#dcdfe3;--soft:#eceef1;--accent:#1b5fb4;--on-accent:#fff;--rest:#b9bfc7;
+--clear:#257de0;--shake:#f47230;--backlight:#f2a600;--occl:#6a4ce2;--size:#00b894;--edge:#ee7fac;--cloud:#008a17;--extra:#ec4647}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#121314;--surface:#1c1d1f;--ink:#efefef;--ink2:#a5a9ae;--line:#35383c;--soft:#2a2c2f;--accent:#6aa9f4;--on-accent:#0d1a2a;--rest:#5a6068;
+--clear:#338ced;--shake:#e76624;--backlight:#d28e05;--occl:#9887ef;--size:#00a888;--edge:#e24d8b;--cloud:#0aac23;--extra:#eb6263}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.55 "Noto Sans CJK SC","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif}
+button,input,select{font:inherit;color:inherit}
+select{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px}
+button{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:6px 12px;cursor:pointer}
+button:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+button.main{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+header{padding:18px 20px 10px;max-width:1500px;margin:auto}
+h1{font-size:22px;margin:0 0 2px;font-weight:650}
+h2{font-size:17px;margin:0 0 4px;font-weight:650}
+p{margin:0 0 10px;max-width:68ch}
+.dim{color:var(--ink2)}
+.wrap{max-width:1500px;margin:auto;padding:0 20px 40px;display:grid;grid-template-columns:340px minmax(0,1fr);gap:20px;align-items:start}
+.panel{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.side{position:sticky;top:12px;max-height:calc(100vh - 24px);overflow:auto}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px}
+.chips button{padding:3px 10px;font-size:14px}
+.chips button[aria-pressed=true]{background:var(--accent);border-color:var(--accent);color:var(--on-accent)}
+.f{padding:7px 0 5px;border-top:1px solid var(--line)}
+.f .top{display:flex;align-items:center;gap:8px}
+.sw{width:11px;height:11px;border-radius:3px;flex:none}
+.f .nm{flex:1;font-weight:550}
+.f .pt{font-variant-numeric:tabular-nums;font-size:14px;color:var(--ink2);white-space:nowrap}
+.f input[type=range]{width:100%;margin:2px 0 0;accent-color:var(--accent);height:22px}
+.veto input[type=number]{width:62px;padding:1px 4px;border:1px solid var(--line);border-radius:4px;background:var(--surface)}
+summary.h{font-size:17px;font-weight:650;color:var(--ink);border:0;padding:0 0 4px}
+.veto{display:flex;gap:6px;align-items:center;font-size:14px;padding:5px 0;flex-wrap:wrap}
+summary{cursor:pointer;padding:9px 0;border-top:1px solid var(--line);color:var(--ink2)}
+.acts{display:flex;flex-wrap:wrap;gap:8px;border-top:1px solid var(--line);padding-top:12px}
+nav{display:flex;gap:4px;margin-bottom:14px;overflow-x:auto;border-bottom:1px solid var(--line)}
+nav button{border:0;background:none;border-radius:0;padding:8px 14px;white-space:nowrap;color:var(--ink2);border-bottom:3px solid transparent}
+nav button[aria-selected=true]{color:var(--ink);font-weight:650;border-bottom-color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden;display:flex;flex-direction:column}
+.card.pick{border-color:var(--accent);box-shadow:0 0 0 2px var(--accent)}
+.pic{position:relative;aspect-ratio:16/9;background:#000;overflow:hidden}
+.pic video,.pic img{width:100%;height:100%;object-fit:contain;display:block}
+.tag{position:absolute;left:8px;top:8px;background:rgba(0,0,0,.66);color:#fff;border-radius:5px;padding:1px 8px;font-size:13px}
+.tag.on{background:var(--accent);color:var(--on-accent);font-weight:650}
+.b{padding:9px 12px 11px}
+.row{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+.big{font-size:24px;font-weight:650;font-variant-numeric:tabular-nums;line-height:1.2}
+.bar{display:flex;gap:2px;height:10px;margin:6px 0 7px;border-radius:4px;overflow:hidden;background:var(--soft)}
+.bar i{display:block;height:100%}
+.why{font-size:13.5px;min-height:21px}
+.num{font-size:12.5px;color:var(--ink2);font-variant-numeric:tabular-nums}
+.tools{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:12px}
+.pair{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
+.say{font-size:17px;font-weight:550;margin-bottom:6px}
+ul{margin:4px 0 10px;padding-left:20px}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}
+th{font-weight:550;color:var(--ink2)}
+td.r,th.r{text-align:right}
+.scroll{overflow-x:auto}
+.prog{height:6px;border-radius:3px;background:var(--soft);margin:4px 0 14px;overflow:hidden}.prog i{display:block;height:100%;background:var(--accent)}
+.cams{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-bottom:14px}
+.lanes{width:100%;display:block;cursor:pointer;touch-action:none}
+.legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:13px;color:var(--ink2);margin-bottom:12px}
+.legend span{display:inline-flex;gap:5px;align-items:center}
+#msg{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);background:var(--ink);color:var(--surface);padding:8px 16px;border-radius:8px;opacity:0;pointer-events:none;transition:opacity .2s}
+#msg.on{opacity:1}
+@media (max-width:900px){.wrap{grid-template-columns:minmax(0,1fr);padding:0 16px 32px}.side{position:static;max-height:none}.cams{grid-template-columns:1fr 1fr;gap:8px}.pair{gap:8px}header{padding:14px 16px 8px}}
+@media (max-width:520px){.grid{grid-template-columns:1fr 1fr;gap:8px}.grid .num{display:none}.b{padding:7px 9px 9px}.big{font-size:20px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header>
+<h1 id="title"></h1>
+<p class="dim">每个毛病最多扣几分由你定。小毛病几乎不扣，毛病越重扣得越多，扣满为止；100 分减去所有扣分，就是这路画面的得分。</p>
+</header>
+<div class="wrap">
+<aside class="panel side" aria-label="侧重点设置">
+<details id="set" open>
+<summary class="h">你更看重什么</summary>
+<div class="chips" id="presets"></div>
+<div id="factors"></div>
+<details><summary>一票否决：超过就直接不选</summary><div id="vetoes"></div></details>
+<details><summary>清晰度的五个细项，默认已含在“清晰”里</summary><div id="extras"></div></details>
+</details>
+<div class="acts"><button class="main" id="save">导出设置</button><button id="load">导入设置</button><input type="file" id="file" accept=".json,application/json" hidden></div>
+</aside>
+<main>
+<nav role="tablist" id="tabs"></nav>
+<section id="view"></section>
+</main>
+</div>
+<div id="msg" role="status"></div>
+<script>
+/*CFG*/
+/*DATA*/
+</script>
+<script>
+/*CORE*/
+</script>
+<script>
+'use strict';
+const $ = s => document.querySelector(s), el = (t, a = {}, ...c) => { const e = document.createElement(t); for (const k in a) k === 'on' ? Object.entries(a.on).forEach(([n, f]) => e.addEventListener(n, f)) : k === 'text' ? e.textContent = a[k] : a[k] === false || a[k] === undefined ? 0 : e.setAttribute(k, a[k] === true ? '' : a[k]); e.append(...c.filter(x => x !== null && x !== undefined)); return e; };
+const NAME = k => CFG.curves[k].name, COL = k => `var(--${EXTRA.includes(k) ? 'extra' : k})`, I = DATA.items, C = DATA.channels;
+const VETO = { clear: 4, shake: 2, backlight: .7, occl: .5, size: .2, edge: 1, cloud: .7 }, STORE = 'shot-preference-1';
+const FMT = { clear: v => v.toFixed(1), shake: v => v.toFixed(v < 1 ? 2 : 1) + '%', size: v => Math.round(v * 100) + '%' }, show = (k, v) => v === undefined || v === null ? '—' : (FMT[k] || (x => x.toFixed(2)))(v);
+const LAB = { clear: '清晰度', shake: '晃动', backlight: '逆光', occl: '遮挡', size: '大小', edge: '贴边', cloud: '云' }, WANT = { clear: '清晰', shake: '画面稳', backlight: '不逆光', occl: '不被云烟挡住', size: '目标大', edge: '不贴边、不被切掉', cloud: '背景没有云' };
+const word = p => p < 3 ? '不看' : p < 18 ? '次要' : p < 38 ? '一般' : p < 65 ? '重要' : '最看重';
+let pref = { name: '均衡', points: { ...CFG.presets['均衡'] }, veto: {} }, tab = 'rank', stop = () => {};
+try { const s = JSON.parse(localStorage.getItem(STORE)); if (s && s.points) pref = s; } catch (e) {}
+function keep() { try { localStorage.setItem(STORE, JSON.stringify(pref)); } catch (e) {} }
+let mt; function say(t) { $('#msg').textContent = t; $('#msg').classList.add('on'); clearTimeout(mt); mt = setTimeout(() => $('#msg').classList.remove('on'), 2200); }
+
+// ---- settings
+function factor(k) {
+  const pt = el('span', { class: 'pt' }), r = el('input', { type: 'range', min: 0, max: 100, step: 1, 'aria-label': (WANT[k] || NAME(k)) + '，最多扣几分' });
+  r.addEventListener('input', () => { pref.points[k] = +r.value; pref.name = '自定义'; keep(); sync(); draw(); });
+  const box = el('div', { class: 'f', 'data-k': k }, el('div', { class: 'top' }, el('span', { class: 'sw', style: `background:${COL(k)}` }), el('span', { class: 'nm', text: WANT[k] || NAME(k) }), pt), r);
+  box.sync = () => { const p = Math.round(pref.points[k] || 0); r.value = p; pt.textContent = `${word(p)} · 最多扣 ${p}`; };
+  return box;
+}
+function vetoRow(k) {
+  const c = el('input', { type: 'checkbox' }), n = el('input', { type: 'number', min: 0, step: k === 'clear' || k === 'shake' ? .5 : k === 'size' ? 5 : .1, 'aria-label': LAB[k] + '的界限' }), pc = k === 'size' || k === 'shake' ? '%' : '', f = k === 'size' ? 100 : 1;
+  const set = () => { if (c.checked && n.value !== '') pref.veto[k] = +n.value / f; else delete pref.veto[k]; pref.name = '自定义'; keep(); sync(); draw(); }; c.addEventListener('change', set); n.addEventListener('change', set);
+  const box = el('label', { class: 'veto' }, c, LOW.includes(k) ? `${LAB[k]}不到` : `${LAB[k]}达到`, n, pc); box.sync = () => { c.checked = pref.veto[k] !== undefined; n.value = +((c.checked ? pref.veto[k] : VETO[k]) * f).toFixed(2); }; return box;
+}
+MAIN.forEach(k => $('#factors').append(factor(k))); MAIN.forEach(k => $('#vetoes').append(vetoRow(k))); EXTRA.forEach(k => $('#extras').append(factor(k)));
+Object.keys(CFG.presets).forEach(n => $('#presets').append(el('button', { text: n, on: { click: () => { pref = { name: n, points: { ...CFG.presets[n] }, veto: {} }; keep(); sync(); draw(); } } })));
+function sync() { document.querySelectorAll('.f,.veto').forEach(f => f.sync()); document.querySelectorAll('#presets button').forEach(b => b.setAttribute('aria-pressed', b.textContent === pref.name)); }
+$('#save').onclick = () => { const o = { version: 1, name: pref.name, points: pref.points, veto: pref.veto }; if (pref.answers) o.answers = pref.answers; const a = el('a', { href: URL.createObjectURL(new Blob([JSON.stringify(o, null, 1)], { type: 'application/json' })), download: '偏好.json' }); a.click(); say('已导出 偏好.json'); };
+$('#load').onclick = () => $('#file').click();
+$('#file').onchange = async e => { try { const o = JSON.parse(await e.target.files[0].text()); if (!o.points) throw 0; pref = { name: o.name || '自定义', points: o.points, veto: o.veto || {} }; keep(); sync(); draw(); say('已导入'); } catch (x) { say('这个文件不是评分设置'); } e.target.value = ''; };
+
+// ---- pieces of the page
+const seen = new IntersectionObserver(L => L.forEach(e => e.isIntersecting ? e.target.play().catch(() => 0) : e.target.pause()), { rootMargin: '80px' });
+function movie(m, watch = true) { const v = el('video', { muted: true, loop: watch, playsinline: true, preload: 'auto', poster: m[1], src: m[0] }); v.muted = true; if (watch) seen.observe(v); return v; }
+function bar(s) {
+  const b = el('div', { class: 'bar', role: 'img', 'aria-label': `得分 ${s.total.toFixed(0)}` }), sum = Object.values(s.costs).reduce((a, x) => a + x, 0), f = Math.max(100, sum);
+  if (s.total > 0) b.append(el('i', { style: `width:${s.total / f * 100}%;background:var(--rest)` }));
+  for (const k of KEYS) if (s.costs[k] >= 1) b.append(el('i', { style: `width:${s.costs[k] / f * 100}%;background:${COL(k)}`, title: `${NAME(k)} 扣 ${s.costs[k].toFixed(0)}` })); return b;
+}
+const top3 = s => s.blocked ? `不选：${s.blocked}` : Object.entries(s.costs).filter(c => c[1] >= 1).sort((a, b) => b[1] - a[1]).slice(0, 3).map(c => `${NAME(c[0])} -${c[1].toFixed(0)}`).join('，') || '几乎没有扣分';
+const nums = v => ['clear', 'shake', 'size', 'backlight'].map(k => `${LAB[k]} ${show(k, v[k])}`).join(' · ');
+const legend = () => el('div', { class: 'legend' }, el('span', {}, el('i', { class: 'sw', style: 'background:var(--rest)' }), '剩下的分'), ...MAIN.map(k => el('span', {}, el('i', { class: 'sw', style: `background:${COL(k)}` }), NAME(k) + '扣分')), EXTRA.some(k => pref.points[k] >= 1) ? el('span', {}, el('i', { class: 'sw', style: 'background:var(--extra)' }), '细项扣分') : null);
+function card(i, extra = {}) {
+  const tag = el('span', { class: 'tag' }), sc = el('span', { class: 'big' }), hold = el('div'), why = el('div', { class: 'why' }), c = el('div', { class: 'card' }, el('div', { class: 'pic' }, movie(I[i].m), tag), el('div', { class: 'b' }, el('div', { class: 'row' }, sc, el('span', { class: 'dim', text: `画面 ${i + 1}` })), hold, why, el('div', { class: 'num', text: nums(I[i].v) }), extra.foot));
+  c.paint = (t, on) => { const s = score(I[i].v, pref); tag.textContent = t; tag.hidden = !t; tag.classList.toggle('on', !!on); c.classList.toggle('pick', !!on); sc.textContent = s.blocked ? '不选' : s.total.toFixed(0) + ' 分'; hold.replaceChildren(bar(s)); why.textContent = top3(s); }; return c;
+}
+const order = L => [...L].sort((a, b) => { const x = score(I[a].v, pref), y = score(I[b].v, pref); return (x.blocked ? 1 : 0) - (y.blocked ? 1 : 0) || y.raw - x.raw; });
+const some = n => { const a = I.map((x, i) => i); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a.slice(0, n); };
+
+// ---- 1 ranking
+let six = null;
+function rank(v) {
+  const cards = new Map(), grid = el('div', { class: 'grid' }), lg = el('div');
+  const again = el('button', { text: '随机抽 6 路，看选哪一路', on: { click: () => { six = some(6); paint(true); } } }), all = el('button', { text: '看全部', on: { click: () => { six = null; paint(true); } } });
+  v.append(el('h2', { text: '排名' }), el('p', { class: 'dim', text: '拖动“你更看重什么”里的滑块，顺序马上跟着变。色条越长，说明那一项扣得越多。' }), el('div', { class: 'tools' }, again, all), lg, grid);
+  function paint(re) { const L = order(six || I.map((x, i) => i)); L.forEach((i, n) => { if (!cards.has(i)) cards.set(i, card(i)); const ok = !score(I[i].v, pref).blocked; cards.get(i).paint(n === 0 && ok ? '选这一路' : `第 ${n + 1}`, n === 0 && ok); }); const E = L.map(i => cards.get(i)), now = [...grid.children]; if (re || E.some((e, n) => e !== now[n])) grid.replaceChildren(...E); lg.replaceChildren(legend()); all.hidden = !six; }
+  paint(true); return paint;
+}
+
+// ---- 2 two shots
+let duo = null;
+function dilemma(f) { let best = null, top = 1e9; for (let a = 0; a < I.length; a++) for (let b = 0; b < I.length; b++) if (a !== b) { const s = f(I[a].v, I[b].v); if (s !== null && s + Math.random() * .25 < top) { top = s; best = [a, b]; } } return best; }
+const near = (x, y, w) => Math.abs(x - y) / w, ASK = [
+  ['小而稳，还是大而晃', (a, b) => a.shake < .35 && b.shake > 1.2 && b.size > a.size + .2 ? near(a.clear, b.clear, 2) + near(a.backlight, b.backlight, .3) + near(a.cloud, b.cloud, 1) : null],
+  ['稳但逆光，还是微晃但清晰', (a, b) => a.shake < .4 && a.backlight > .5 && b.shake > .5 && b.shake < 2.8 && b.clear > 7.5 && b.backlight < .3 ? near(a.size, b.size, .3) + near(a.cloud, b.cloud, 1) : null],
+  ['小而清楚，还是大而发灰', (a, b) => a.clear > 7 && b.clear < 5.5 && b.size > a.size + .15 && b.backlight < .4 ? near(a.shake, b.shake, 1) + near(a.cloud, b.cloud, 1) : null],
+  ['逆光但轮廓清楚，还是不逆光但偏暗', (a, b) => a.backlight > .5 && a.clear > 3.5 && b.backlight < .2 && b.dark > .6 ? near(a.size, b.size, .3) + near(a.shake, b.shake, 1) : null]].filter(q => dilemma(q[1]));
+function pair(v) {
+  if (!duo) duo = ASK.length ? dilemma(ASK[0][1]) : some(2);
+  const two = el('div', { class: 'pair' }), out = el('div', { class: 'panel' }); let cs;
+  const pickers = [0, 1].map(n => el('select', { 'aria-label': n ? '第二路' : '第一路', on: { change: e => { duo[n] = +e.target.value; build(); } } }, ...I.map((x, i) => el('option', { value: i, text: `画面 ${i + 1}` }))));
+  v.append(el('h2', { text: '两路里选哪一路' }), el('p', { class: 'dim', text: '常见的两难。选谁取决于你的设置；下面写明差在哪，以及调到多少会改选另一路。' }), el('div', { class: 'tools' }, ...ASK.map(q => el('button', { text: q[0], on: { click: () => { duo = dilemma(q[1]); build(); } } })), el('button', { text: '随机两路', on: { click: () => { duo = some(2); build(); } } }), pickers[0], pickers[1]), two, out);
+  function build() { cs = duo.map(i => card(i)); two.replaceChildren(...cs); pickers.forEach((p, n) => p.value = duo[n]); paint(); }
+  function paint() {
+    const r = compare(I[duo[0]].v, I[duo[1]].v, pref), L = ['左边', '右边']; cs.forEach((c, n) => c.paint(r.win === n ? '选这一路' : '', r.win === n)); out.replaceChildren();
+    if (r.win === null) { out.append(el('div', { class: 'say', text: '两路都被直接排除了，都不选。' })); return; }
+    if (r.blocked) { out.append(el('div', { class: 'say', text: `选${L[r.win]}：另一路因为“${r.blocked}”被直接排除。` })); return; }
+    const close = r.gap < 5; out.append(el('div', { class: 'say', text: `选${L[r.win]}，高 ${r.gap.toFixed(0)} 分${close ? '。差不到 5 分，算差不多，实际不会为它换台' : ''}` }));
+    const li = (d, w) => d.slice(0, 3).map(x => `${NAME(x[0])}${w} ${x[1].toFixed(0)} 分`).join('，'); const u = el('ul'); if (r.pro.length) u.append(el('li', { text: '赢在：' + li(r.pro, '少扣') })); if (r.con.length) u.append(el('li', { text: '输在：' + li(r.con, '多扣') })); out.append(u);
+    const f = r.flips.slice(0, 3); out.append(el('p', { class: 'dim', text: f.length ? '想改选另一路，可以把：' : '只动一个滑块，改变不了这个结果。' }));
+    if (f.length) out.append(el('div', { class: 'tools' }, ...f.map(([k, w, to]) => { const t = to > w ? Math.min(100, to + 1) : Math.max(0, to - 1); return el('button', { text: `“${WANT[k] || NAME(k)}”从 ${Math.round(w)} ${t > w ? '加到' : '降到'} ${t}`, on: { click: () => { pref.points[k] = t; pref.name = '自定义'; keep(); sync(); draw(); } } }); })));
+    const tb = el('table', {}, el('tr', {}, el('th', { text: '项目' }), el('th', { class: 'r', text: '左边' }), el('th', { class: 'r', text: '扣分' }), el('th', { class: 'r', text: '右边' }), el('th', { class: 'r', text: '扣分' }))), s = duo.map(i => score(I[i].v, pref));
+    KEYS.filter(k => pref.points[k] >= 1).forEach(k => tb.append(el('tr', {}, el('td', { text: NAME(k) }), el('td', { class: 'r', text: show(k, I[duo[0]].v[k]) }), el('td', { class: 'r', text: s[0].costs[k].toFixed(0) }), el('td', { class: 'r', text: show(k, I[duo[1]].v[k]) }), el('td', { class: 'r', text: s[1].costs[k].toFixed(0) })))); out.append(el('div', { class: 'scroll' }, tb));
+  }
+  build(); return paint;
+}
+
+// ---- 3 questions
+let quiz = null, ask = null; const NQ = 15;
+function questions(v) {
+  const box = el('div'); v.append(el('h2', { text: '答题定侧重' }), el('p', { class: 'dim', text: `不用想分数。每次看两路画面，点你会播的那一路，${NQ} 题左右就能算出你的侧重点。几个人各答一遍，还能看出大家的标准差在哪。` }), box);
+  function start() { quiz = new Quiz(I.map(x => x.v), Math.floor(Math.random() * 1e9)); ask = quiz.next(); paint(); }
+  function paint() {
+    box.replaceChildren(); if (!quiz) { box.append(el('button', { class: 'main', text: '开始', on: { click: start } })); return; }
+    const n = quiz.log.length; if (n >= NQ && !quiz.more) { done(); return; }
+    const pick = a => { quiz.answer(ask[0], ask[1], a); if (quiz.log.length % 5 === 0) quiz.more = quiz.log.length < NQ; ask = quiz.next(); paint(); };
+    const two = el('div', { class: 'pair' }, ...ask.map((i, m) => { const b = el('button', { class: 'card', style: 'padding:0;text-align:left', 'aria-label': m ? '选右边' : '选左边', on: { click: () => pick(m ? 0 : 1) } }, el('div', { class: 'pic', style: 'width:100%' }, movie(I[i].m)), el('div', { class: 'b' }, el('b', { text: m ? '选右边' : '选左边' }))); return b; }));
+    box.append(el('div', { class: 'dim', text: `第 ${n + 1} 题` }), el('div', { class: 'prog' }, el('i', { style: `width:${Math.min(100, n / NQ * 100)}%` })), two, el('div', { class: 'tools' }, el('button', { text: '差不多', on: { click: () => pick(.5) } }), n >= 5 ? el('button', { text: '先看结果', on: { click: done } }) : null, el('button', { text: '重新开始', on: { click: start } })));
+  }
+  function done() {
+    const w = quiz.result(), g = quiz.agreement(), m = MAIN.filter(k => w[k] >= 1).sort((a, b) => w[b] - w[a]), top = Math.max(...m.map(k => w[k]), 1); box.replaceChildren(el('div', { class: 'panel' }, el('div', { class: 'say', text: `你最看重：${m.slice(0, 2).map(k => WANT[k]).join('，其次是')}` }), el('p', { class: 'dim', text: `按这个设置，你答过的 ${g.n} 题里有 ${g.ok} 题结论一致${g.n - g.ok > 2 ? '。不一致的偏多，可能有的题两路本来就差不多，建议多答几题' : ''}。` }),
+      el('table', {}, ...m.map(k => el('tr', {}, el('td', { style: 'width:9.5em', text: WANT[k] }), el('td', {}, el('div', { style: `height:12px;border-radius:0 4px 4px 0;width:${w[k] / top * 100}%;background:${COL(k)}` })), el('td', { class: 'r', style: 'width:6em', text: `最多扣 ${w[k]}` })))),
+      el('div', { class: 'tools', style: 'margin-top:14px' }, el('button', { class: 'main', text: '用这个设置', on: { click: () => { pref = { name: '答题得出', points: { ...w }, veto: { ...pref.veto }, answers: quiz.log.map(([i, j, a]) => [i + 1, j + 1, a]) }; keep(); sync(); tab = 'rank'; tabs(); draw(true); say('已用上'); } } }), el('button', { text: '再答 5 题', on: { click: () => { quiz.more = true; paint(); } } }), el('button', { text: '重新开始', on: { click: start } }))));
+  }
+  paint(); return () => {};
+}
+
+// ---- 4 cameras over time
+function replay(v) {
+  const T = DATA.seconds, vids = C.map(c => movie(c.m, false)), tags = C.map(() => el('span', { class: 'tag' })), foot = C.map(() => el('div', { class: 'why' })), cards = C.map((c, i) => el('div', { class: 'card' }, el('div', { class: 'pic' }, vids[i], tags[i]), el('div', { class: 'b' }, foot[i])));
+  const play = el('button', { class: 'main', text: '播放' }), now = el('span', { class: 'say', style: 'margin:0' }), cv = el('canvas', { class: 'lanes', role: 'img', 'aria-label': '每路画面随时间能不能选，以及当时选了哪一路' }), list = el('div', { class: 'dim' });
+  v.append(el('h2', { text: '多路回放' }), el('p', { class: 'dim', text: `${C.length} 路画面同时播放，按你的设置自动选一路。差不到 5 分不换，免得来回跳。1 号机位中间的 5 秒是模拟的过顶。` }), el('div', { class: 'cams' }, ...cards), el('div', { class: 'tools' }, play, now), el('div', { class: 'panel' }, el('div', { class: 'legend' }, el('span', {}, el('i', { class: 'sw', style: 'background:var(--accent)' }), '正在播这一路'), el('span', {}, el('i', { class: 'sw', style: 'background:var(--rest)' }), '能选，越高分越高'), el('span', {}, el('i', { class: 'sw', style: 'background:repeating-linear-gradient(45deg,var(--rest) 0 2px,transparent 2px 5px)' }), '不能选')), cv, list));
+  const N = Math.round(T * 6), at = C.map(c => { let j = 0; return Array.from({ length: N }, (x, i) => { while (j < c.rows.length - 1 && c.rows[j + 1][0] <= i / 6 + 1e-6) j++; return c.rows[j][1]; }); });
+  let P = [], S = [], t = 0, raf = 0, on = false;
+  function calc() { const r = new Ranker(pref); P = []; S = []; for (let i = 0; i < N; i++) { P.push(r.update(at.map(a => a[i]), i / 6)); S.push(r.scores); }
+    const cuts = P.reduce((a, p, i) => { if (!i || p !== P[i - 1]) a.push([i / 6, p, i]); return a; }, []); list.textContent = '切换过程：' + cuts.map(([a, p, i]) => { let q = p === null ? '都不能选' : C[p].name; if (i && P[i - 1] !== null) { const s = S[i][P[i - 1]]; if (s.blocked) q += `（${C[P[i - 1]].name}${s.blocked}）`; } return `${a.toFixed(0)} 秒 ${q}`; }).join(' → '); }
+  function lanes() {
+    const w = cv.parentElement.clientWidth - 34, H = 30, h = C.length * H + 20, d = devicePixelRatio || 1; cv.width = w * d; cv.height = h * d; cv.style.height = h + 'px'; const g = cv.getContext('2d'), cs = getComputedStyle(document.documentElement), c = n => cs.getPropertyValue(n).trim(), L = 74, X = i => L + (w - L) * i / N; g.scale(d, d); g.font = '13px ' + getComputedStyle(document.body).fontFamily; g.textBaseline = 'middle';
+    C.forEach((x, k) => { const y = k * H; g.fillStyle = c('--ink'); g.fillText(x.name, 0, y + H / 2); for (let i = 0; i < N; i++) { const s = S[i][k], a = X(i), b = X(i + 1); if (s.blocked) { g.strokeStyle = c('--rest'); g.lineWidth = 1; g.beginPath(); g.moveTo(a, y + H - 5); g.lineTo(b, y + H - 13); g.stroke(); } else { const e = Math.max(2, (H - 6) * s.total / 100); g.fillStyle = P[i] === k ? c('--accent') : c('--rest'); g.fillRect(a, y + H - 3 - e, b - a + .4, e); } } g.fillStyle = c('--line'); g.fillRect(L, y + H - 2, w - L, 1); });
+    g.fillStyle = c('--ink2'); g.font = '12px sans-serif'; for (let s = 0; s <= T; s += 2) g.fillText(s + (s ? '' : ' 秒'), X(s * 6) - (s ? 6 : 0), h - 8); g.fillStyle = c('--ink'); g.fillRect(X(t * 6) - 1, 0, 2, h - 18);
+  }
+  function mark() { const i = Math.min(N - 1, Math.floor(t * 6)); C.forEach((c, k) => { const s = S[i][k], me = P[i] === k; cards[k].classList.toggle('pick', me); tags[k].textContent = me ? '正在播' : c.name; tags[k].classList.toggle('on', me); foot[k].textContent = s.blocked ? `不能选：${s.blocked}` : `${s.total.toFixed(0)} 分 ${top3(s)}`; }); now.textContent = `${t.toFixed(1)} 秒：${P[i] === null ? '都不能选' : '播 ' + C[P[i]].name}`; lanes(); }
+  function seek(x) { t = Math.max(0, Math.min(T - .05, x)); vids.forEach(v => { try { v.currentTime = t; } catch (e) {} }); mark(); }
+  function tick() { if (!on) return; t = vids[0].currentTime; if (t >= T - .1 || vids[0].ended) { seek(0); vids.forEach(v => v.play().catch(() => 0)); } else { vids.forEach(v => { if (Math.abs(v.currentTime - t) > .25) v.currentTime = t; }); mark(); } raf = requestAnimationFrame(tick); }
+  play.onclick = () => { on = !on; play.textContent = on ? '暂停' : '播放'; vids.forEach(v => on ? v.play().catch(() => 0) : v.pause()); if (on) tick(); };
+  const pos = e => { const r = cv.getBoundingClientRect(); seek((e.clientX - r.left - 74) / (r.width - 74) * T); }; cv.addEventListener('pointerdown', e => { cv.setPointerCapture(e.pointerId); pos(e); }); cv.addEventListener('pointermove', e => { if (e.buttons) pos(e); });
+  const rs = () => lanes(); addEventListener('resize', rs); stop = () => { on = false; cancelAnimationFrame(raf); removeEventListener('resize', rs); vids.forEach(v => v.pause()); };
+  calc(); requestAnimationFrame(mark); return () => { calc(); mark(); };
+}
+
+// ---- tabs
+const TABS = { rank: ['排名', rank], pair: ['二选一', pair], ask: ['答题定侧重', questions], play: ['多路回放', replay] }; if (!C.length) delete TABS.play; let paint = () => {};
+function tabs() { $('#tabs').replaceChildren(...Object.entries(TABS).map(([k, t]) => el('button', { role: 'tab', 'aria-selected': String(k === tab), text: t[0], on: { click: () => { tab = k; tabs(); draw(true); } } }))); }
+function draw(fresh) { if (fresh) { stop(); stop = () => {}; seen.disconnect(); $('#view').replaceChildren(); paint = TABS[tab][1]($('#view')); } else paint(); }
+document.title = DATA.title; $('#title').textContent = DATA.title; if (DATA.note) $('header').append(el('p', { class: 'dim', style: 'font-size:13px', text: DATA.note })); if (innerWidth <= 900) $('#set').open = false; sync(); tabs(); draw(true);
+</script>
+</body>
+</html>

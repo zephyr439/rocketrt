@@ -108,6 +108,8 @@ class ShotState:
     watch: CloudState = None
     ready: bool = False                          # the target is in view and has stayed (rocketrt.steady.TargetGate), looked at on every frame
     why: str = "no_target"                       # ok, or why not: no_target, turning, cloud, confirming, small
+    size: float = None                           # long side of the box / picture height
+    edge: float = None                           # 0..1: the body lies at the picture's edge (1 = touches it, probably cut off; 0 = at least EDGE_FREE of the height away)
     shake: float = None                          # % of the picture height (rocketrt.steady.ShakeMeter); None: less than a second of path
     raw: ShotVerdict = field(default=None, repr=False)      # the last judged picture alone
 
@@ -124,6 +126,8 @@ class ShotState:
         d = dict(t=round(float(self.t), 3), judged=self.judged, warning=self.warning, ready=self.ready, why=self.why)
         if self.shake is not None:
             d["shake"] = round(self.shake, 3)
+        if self.size is not None:
+            d["size"], d["edge"] = round(self.size, 3), round(self.edge, 3)
         if self.judged:
             b, m = self.backlight, self.imaging
             d.update(backlit=bool(b.backlit), backlight=round(float(b.score), 3), confidence=round(float(b.confidence), 3), clear=round(m.clear, 2),
@@ -170,7 +174,7 @@ class ChannelShot:
     for clouds in the whole picture (None = never, saves about 3 ms each time). quick_s: the cloud warning looks again this
     long after a judged picture (about 12 looks a second in all; None = only the judged pictures, slower warnings).
     gate, shake: ready / why and the shake figure; both look at every frame (about 0.6 ms), so call update() for every frame."""
-    HOLD_S, CLEAR_BAND, DIM_BAND = 1.0, 0.3, 0.12
+    HOLD_S, CLEAR_BAND, DIM_BAND, EDGE_FREE = 1.0, 0.3, 0.12, 0.03
 
     def __init__(self, every_s=0.16, cloud_every_s=1.0, alpha=0.4, rgb=None, min_box_frac=None, detect_cuts=True, quick_s=0.06, gate=True, shake=True):
         self.every_s, self.cloud_every_s, self.alpha, self.rgb, self.min_box_frac = every_s, cloud_every_s, alpha, rgb, min_box_frac
@@ -217,6 +221,11 @@ class ChannelShot:
             k["why"] = self.gate.why
         else:
             k["ready"], k["why"] = s.judged, "ok" if s.judged else "no_target"
+        k["size"] = k["edge"] = None
+        if box is not None:
+            h, w = img.shape[:2]
+            k["size"] = float(max(box[2] - box[0], box[3] - box[1])) / h
+            k["edge"] = float(np.clip(1 - min(box[0], box[1], w - box[2], h - box[3]) / (self.EDGE_FREE * h), 0, 1))
         self.state = replace(s, **k)
         return self.state
 
