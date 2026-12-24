@@ -25,9 +25,10 @@ class ShakeMeter:
     """How far the rocket jumps to and fro in the picture: root mean square distance from its own smooth path over the last
     WIN_S seconds, in % of the picture height (0.1 = about one pixel at 1080 lines). Climbing through the picture, a steady
     pan and a slow drift are smooth and do not count. The body's pixels are aligned from frame to frame, the box only says
-    where to look: a detector's box jumps by itself. Needs every frame (a camera's 25-60 per second); repeated frames are
-    left out. One object per camera."""
+    where to look: a detector's box jumps by itself. Best with every frame; 6 a second still give the same figure within 15 % for
+    four clips out of five. Repeated frames are left out. One object per camera."""
     WIN_S, MIN_S, GAP_S, DEG = 2.0, 1.0, 0.25, 3
+    STEP_S = 0.028                              # 25-30 looks a second are enough; of a 50 or 60 per second camera every second frame is measured
     EASE_S = 0.7                                # the figure follows with this delay (large swings make it jump otherwise)
     JUMP = 0.25                                 # a step of more than this part of the picture height is another shot, not a shake
     SIDE = 96                                   # the piece around the body is measured at SIDE x SIDE
@@ -86,6 +87,8 @@ class ShakeMeter:
 
     def update(self, img, box, t):
         """shake in % of the picture height, or None (no box, or less than MIN_S of path)"""
+        if self.path and 0 <= t - self.path[-1][0] < self.STEP_S:
+            return self.value
         rect = self._rect(img.shape, box) if box is not None else None
         if self.path and (t - self.path[-1][0] > self.GAP_S or t - self.t_box > self.GAP_S):
             self.reset()
